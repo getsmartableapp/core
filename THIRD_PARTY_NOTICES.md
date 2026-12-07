@@ -64,6 +64,7 @@ the source below, which keeps its own licence:
 | Stark curve RFC 6979 nonces | [starknet-rs](https://github.com/xJonathanLEI/starknet-rs)'s `starknet-crypto/test-data/rfc6979_padded.json` and `rfc6979_not_padded.json` at the tag `starknet-crypto/v0.8.1`, generated from cairo-lang | MIT OR Apache-2.0 |
 | A transparent Zcash address and its TEX form | [ZIP-320](https://zips.z.cash/zip-0320)'s reference pair | MIT, the ZIP's owners (Daira-Emma Hopwood, Kris Nuttycombe) |
 | Zcash signature digests and transaction ids | Six transparent version 5 transactions from Zcash's mainnet (heights 3,576,097 to 3,576,132) and the coins they spend, as zec.rocks' lightwalletd served them on 15 November 2026 — the network's own record, verified by the signatures in them | Public blockchain data |
+| THORChain, Osmosis and Cardano readings | Two THORChain transactions of 18 November 2026 (the send `7810CD5B…D299AA` at height 28,725,562 and the `MsgDeposit` of the swap `7D754223…5C80FE`), an Osmosis swap (`D1D57F59…94A4`, height 75,649,302) and an ICS-20 transfer (`F709DCBB…3703`, height 75,649,419) of 20 November 2026, as their nodes served them, and a Cardano deposit to Maya of 19 November 2026 (`4164a6bd…01fe`) — the networks' own records | Public blockchain data |
 
 ## Dependencies
 

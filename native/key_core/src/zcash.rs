@@ -11,11 +11,14 @@
 //! `scriptSig` empty, then the coin each input spends — reads it in the one
 //! shape the module writes (version 5 under the overwinter flag, version
 //! group `0x26A7270A`, no lock time, an expiry height, the sequence
-//! `0xFFFFFFFE`, pay-to-public-key-hash or pay-to-script-hash outputs, no
+//! `0xFFFFFFFE`, pay-to-public-key-hash or pay-to-script-hash outputs and at
+//! most one memo of printable text in an `OP_RETURN` worth nothing, no
 //! Sapling and no Orchard part), holds the fee to the inputs' sum less the
 //! outputs', computes each input's signature digest and the transaction's id
 //! itself, and spells each output's address itself: `t1…`, `t3…`, or the
 //! ZIP-320 `tex1…` form of a `t1` where the module says the person wrote one.
+//! The memo is read out as its text: the instruction a THORChain or Maya
+//! deposit carries is what the screen shows.
 //!
 //! **Nothing secret passes through this file but in [`sign`]**, which is
 //! handed the key: what [`Request::read`] and [`reading`] return is a
@@ -70,6 +73,12 @@ pub(crate) const P2SH_VERSION: [u8; 2] = [0x1C, 0xBD];
 /// its script spells, or ZIP-320's TEX form of a `t1`.
 const SPELT_TRANSPARENT: u8 = 0;
 const SPELT_TEX: u8 = 1;
+
+/// And that an output is no recipient but the deposit's memo — an
+/// `OP_RETURN` worth nothing ([`memo_text`]). Since 19 November 2026: a sale
+/// of ZEC through THORChain or Maya is a payment to the protocol's vault
+/// with its instruction in such an output.
+const SPELT_MEMO: u8 = 2;
 
 /// More inputs or outputs than this is a request the module never writes.
 const MAX_ENTRIES: usize = 0xFC;
@@ -147,6 +156,14 @@ pub(crate) struct Output<'a> {
     tex: bool,
 }
 
+impl<'a> Output<'a> {
+    /// The memo this output carries, where it is one: worth nothing, its
+    /// script [`memo_text`]'s.
+    fn memo(&self) -> Option<&'a str> {
+        if self.amount == 0 { memo_text(self.script) } else { None }
+    }
+}
+
 /// A request read and held to everything that needs no key.
 pub(crate) struct Request<'a> {
     /// The path of the key every input is signed with.
@@ -174,6 +191,29 @@ fn p2sh_hash(script: &[u8]) -> Option<&[u8]> {
         [0xa9, 0x14, hash @ .., 0x87] if hash.len() == 20 => Some(hash),
         _ => None,
     }
+}
+
+/// The text of a memo output's script: `OP_RETURN` and one push of 1 to 80
+/// bytes, each printable ASCII (`0x20` to `0x7E`), in the shortest push that
+/// carries them — a direct push up to 75 bytes, `OP_PUSHDATA1` from 76 — or
+/// none.
+///
+/// **80 bytes and printable text, because that is what is read.** THORChain's
+/// observer (`bifrost/pkg/chainclients/utxo/client_internal.go`, `getMemo`)
+/// decodes an `OP_RETURN` only as printable ASCII and reads it as no memo
+/// otherwise; both protocols state 80 bytes as a transparent Zcash memo's
+/// limit (`common/chain.go`, `MaxMemoLength`), and the module writes no
+/// other.
+fn memo_text(script: &[u8]) -> Option<&str> {
+    let data = match script {
+        [0x6a, n @ 0x01..=0x4b, data @ ..] if data.len() == usize::from(*n) => data,
+        [0x6a, 0x4c, n @ 0x4c..=0x50, data @ ..] if data.len() == usize::from(*n) => data,
+        _ => return None,
+    };
+    if !data.iter().all(|b| (0x20..=0x7e).contains(b)) {
+        return None;
+    }
+    std::str::from_utf8(data).ok()
 }
 
 impl<'a> Request<'a> {
@@ -209,9 +249,12 @@ impl<'a> Request<'a> {
             let amount = t.u64()?;
             let length = t.compact()?;
             let script = t.take(length)?;
-            outputs_hold &= amount > 0
+            let pays = amount > 0
                 && amount <= MAX_MONEY
                 && (p2pkh_hash(script).is_some() || p2sh_hash(script).is_some());
+            // A memo is worth nothing: an `OP_RETURN` with an amount burns it.
+            let memo = amount == 0 && memo_text(script).is_some();
+            outputs_hold &= pays || memo;
             outputs.push(Output { amount, script, tex: false });
         }
         // No Sapling spend, no Sapling output, no Orchard action: the three
@@ -228,15 +271,23 @@ impl<'a> Request<'a> {
             inputs.push(Input { prevout, sequence, amount, script });
         }
         for output in &mut outputs {
+            // Said by the module and found in the script, both: a memo is
+            // never spelt as a recipient, nor a recipient as a memo.
+            let memo = memo_text(output.script).is_some();
             match r.u8()? {
-                SPELT_TRANSPARENT => {}
+                SPELT_TRANSPARENT => outputs_hold &= !memo,
                 SPELT_TEX => {
                     outputs_hold &= p2pkh_hash(output.script).is_some();
                     output.tex = true;
                 }
+                SPELT_MEMO => outputs_hold &= memo,
                 _ => return refused(),
             }
         }
+        // One memo at most — the protocols join several into one — and a
+        // payment beside it: a memo alone deposits nothing.
+        let memos = outputs.iter().filter(|o| o.memo().is_some()).count();
+        outputs_hold &= memos <= 1 && memos < outputs.len();
         let fee = r.u64()?;
         if r.at != bytes.len() {
             return malformed();
@@ -425,9 +476,9 @@ pub(crate) fn transparent_address(version: [u8; 2], hash: &[u8]) -> String {
     base58(&[data.as_slice(), &check[..4]].concat())
 }
 
-const BECH32: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+pub(crate) const BECH32: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
-fn bech32_polymod(values: &[u8]) -> u32 {
+pub(crate) fn bech32_polymod(values: &[u8]) -> u32 {
     let mut chk: u32 = 1;
     for v in values {
         let top = chk >> 25;
@@ -477,7 +528,7 @@ fn output_address(output: &Output<'_>) -> String {
         (Some(hash), _) if output.tex => tex_address(hash),
         (Some(hash), _) => transparent_address(P2PKH_VERSION, hash),
         (None, Some(hash)) => transparent_address(P2SH_VERSION, hash),
-        (None, None) => unreachable!("held: every output pays a key hash or a script hash"),
+        (None, None) => unreachable!("held: every output but a memo pays a key hash or a script hash"),
     }
 }
 
@@ -493,11 +544,12 @@ fn display_hex(bytes: &[u8]) -> String {
 }
 
 /// What a review screen shows of [request], once [`hold_to_key`] held it:
-/// every input's outpoint and amount; every output in order with its address
-/// — spelt here — its amount, and whether it is the account's change (it pays
-/// [own], the signing key's script); the sum sent to others, the sum spent,
-/// the fee, the expiry height, the transaction's id and every input's
-/// signature digest.
+/// every input's outpoint and amount; every output but a memo in order with
+/// its address — spelt here — its amount, and whether it is the account's
+/// change (it pays [own], the signing key's script); the memo's text, where
+/// an output carries one; the sum sent to others, the sum spent, the fee,
+/// the expiry height, the transaction's id and every input's signature
+/// digest.
 pub(crate) fn reading(request: &Request<'_>, own: &[u8; 25]) -> Value {
     let inputs: Vec<Value> = request
         .inputs
@@ -514,6 +566,7 @@ pub(crate) fn reading(request: &Request<'_>, own: &[u8; 25]) -> Value {
     let outputs: Vec<Value> = request
         .outputs
         .iter()
+        .filter(|output| output.memo().is_none())
         .map(|output| {
             let change = output.script == own;
             if !change {
@@ -531,6 +584,10 @@ pub(crate) fn reading(request: &Request<'_>, own: &[u8; 25]) -> Value {
     let mut out = Map::new();
     out.insert("inputs".into(), Value::Array(inputs));
     out.insert("outputs".into(), Value::Array(outputs));
+    // Held to one at most in [`Request::read`].
+    if let Some(memo) = request.outputs.iter().find_map(Output::memo) {
+        out.insert("memo".into(), Value::String(memo.into()));
+    }
     out.insert("sent".into(), Value::String(sent.to_string()));
     out.insert("spent".into(), Value::String(request.spent().to_string()));
     out.insert("fee".into(), Value::String(request.fee().to_string()));

@@ -149,6 +149,36 @@ pub(crate) fn phrase_text(entropy: &[u8]) -> Result<Zeroizing<Vec<u8>>, Refusal>
     Ok(text)
 }
 
+/// [out] filled from the operating system's random source (`getrandom`), for
+/// a phrase made here ([`crate::kc_generate_phrase`]); a source that gives
+/// nothing is [`Refusal::Internal`]. Under `cfg(test)` a test may replace it
+/// for one call ([`tests::NEXT_RANDOM`]) to see what the call makes of
+/// known bytes, and to see a failure refused.
+pub(crate) fn fill_random(out: &mut [u8]) -> Result<(), Refusal> {
+    #[cfg(test)]
+    if let Some(replace) = tests::take_next_random() {
+        return replace(out);
+    }
+    getrandom::getrandom(out).map_err(|_| Refusal::Internal)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::Refusal;
+    use std::cell::RefCell;
+
+    type Replacement = Box<dyn FnOnce(&mut [u8]) -> Result<(), Refusal>>;
+
+    thread_local! {
+        /// What the next [`super::fill_random`] on this thread does instead.
+        pub(crate) static NEXT_RANDOM: RefCell<Option<Replacement>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn take_next_random() -> Option<Replacement> {
+        NEXT_RANDOM.with(|next| next.borrow_mut().take())
+    }
+}
+
 /// What a session opened on a phrase's [entropy] keeps — phase 7b, a split
 /// backup restored in the core: the BIP-39 seed of the phrase that entropy
 /// spells, with no passphrase, and the entropy itself. The phrase is never
@@ -196,8 +226,9 @@ pub(crate) fn is_evm(path: &DerivationPath) -> bool {
 }
 
 /// Whether [path] is a Cosmos zone's key — BIP-44's purpose and SLIP-44's
-/// coin 118, which six of the seven zones use, or Kava's 459 — which signs
-/// only the SHA-256 of a `SignDoc` the core read for a screen (O58).
+/// coin 118, which six of the seven zones use, Kava's 459 or THORChain's 931
+/// — which signs only the SHA-256 of a `SignDoc` the core read for a screen
+/// (O58).
 pub(crate) fn is_cosmos(path: &DerivationPath) -> bool {
     let mut levels = path.iter();
     let (Some(purpose), Some(coin)) = (levels.next(), levels.next()) else {
@@ -206,7 +237,7 @@ pub(crate) fn is_cosmos(path: &DerivationPath) -> bool {
     purpose.is_hardened()
         && coin.is_hardened()
         && purpose.index() == 44
-        && matches!(coin.index(), 118 | 459)
+        && matches!(coin.index(), 118 | 459 | 931)
 }
 
 /// Whether [path] is an XRP Ledger key — BIP-44's purpose and SLIP-44's coin

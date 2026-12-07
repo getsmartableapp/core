@@ -353,3 +353,4 @@ fn base58_decode(text: &str) -> Option<[u8; 32]> {
 pub(crate) fn message_id(message: &[u8]) -> [u8; 32] {
     Sha256::digest(message).into()
 }
+

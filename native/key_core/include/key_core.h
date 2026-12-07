@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define KC_ABI_VERSION 41
+#define KC_ABI_VERSION 51
 
 #define KC_OK 0
 #define KC_ERR_ARGUMENT 1   /* null pointer, or a buffer of the wrong length */
@@ -185,6 +185,34 @@ int32_t kc_open_sealed(const uint8_t *sealed, size_t sealed_len,
                        const uint8_t *key, size_t key_len,
                        uint64_t *out_handle);
 
+/* A new phrase of `words` words (12 or 24), its entropy from the operating
+   system, opened as a session; the words never leave the core. Another count
+   is KC_ERR_ARGUMENT; no random bytes, KC_ERR_INTERNAL. On any refusal
+   *out_handle is 0 (ABI 45). */
+int32_t kc_generate_phrase(uint32_t words, uint64_t *out_handle);
+
+/* ABI 46: the phrase's words drawn in the core, never handed out as text.
+   A sheet is the 26 letters a-z, each cell_w x cell_h coverage bytes; a
+   picture is 8 cells wide, RGBA, out_len = 8*cell_w*cell_h*4. Word text only
+   for a screen reader (kc_phrase_word_text). A quiz: 3 questions x 4
+   options; the caller never learns which option is right. */
+int32_t kc_phrase_word_count(uint64_t handle, uint8_t *out_count);
+int32_t kc_phrase_draw_word(uint64_t handle, uint8_t index,
+                            const uint8_t *sheet, size_t sheet_len,
+                            uint16_t cell_w, uint16_t cell_h, uint32_t rgba,
+                            uint8_t *out, size_t out_len);
+int32_t kc_phrase_word_text(uint64_t handle, uint8_t index, uint8_t *out,
+                            size_t out_cap, size_t *out_len);
+int32_t kc_quiz_new(uint64_t handle, uint64_t *out_quiz);
+int32_t kc_quiz_position(uint64_t quiz, uint8_t question, uint8_t *out_position);
+int32_t kc_quiz_draw_option(uint64_t quiz, uint8_t question, uint8_t option,
+                            const uint8_t *sheet, size_t sheet_len,
+                            uint16_t cell_w, uint16_t cell_h, uint32_t rgba,
+                            uint8_t *out, size_t out_len);
+int32_t kc_quiz_check(uint64_t quiz, const uint8_t *picks, size_t picks_len,
+                      uint8_t *out_correct);
+int32_t kc_quiz_close(uint64_t quiz);
+
 /* *out_matches: 1 when candidate is the phrase handle was opened on, 0 when
    it is another; compared by the seeds, in constant time, and nothing of the
    candidate kept. A candidate not in the stored form is KC_ERR_PHRASE, before
@@ -197,9 +225,11 @@ int32_t kc_matches_phrase(uint64_t handle, const uint8_t *candidate,
    threshold of which restore it, each sealed under password (NFC UTF-8) as
    SealedShare version 4 writes it: Argon2id with labels' m, t and p, then
    AES-256-GCM, the labels bid and at sealed beside the words. out: a JSON
-   list, per share set, g, m, t, salt and ct; only the share at paper_index
-   (255: none) also carries its words, under w. *out_len is the JSON's
-   length; out_cap short of it is KC_ERR_BUFFER and the shares are gone. */
+   list, per share set, g, m, t, salt and ct; the share at paper_index
+   (255: none) also carries, under paper, the number its words are kept
+   under in the core (ABI 47) - no share's words leave as text. *out_len is
+   the JSON's length; out_cap short of it is KC_ERR_BUFFER and the shares,
+   the paper share's words with them, are gone. */
 int32_t kc_slip39_backup(uint64_t handle, uint8_t threshold, uint8_t count,
                          uint8_t paper_index, const uint8_t *password,
                          size_t password_len, const uint8_t *labels,
@@ -207,30 +237,141 @@ int32_t kc_slip39_backup(uint64_t handle, uint8_t threshold, uint8_t count,
                          size_t *out_len);
 
 /* *out_restores: 1 when the sealed bodies in shares (a JSON list) and the
-   typed paper words (none when paper_len is 0) give back handle's phrase
+   paper share kept under paper (0: none; ABI 47) give back handle's phrase
    from every set of threshold, opened under password; 0 otherwise. Nothing
-   opened leaves. *out_restores is 0 on any refusal. */
+   opened leaves. An unknown or closed paper is KC_ERR_HANDLE. *out_restores
+   is 0 on any refusal. */
 int32_t kc_slip39_check(uint64_t handle, const uint8_t *shares,
-                        size_t shares_len, const uint8_t *paper,
-                        size_t paper_len, uint8_t threshold,
+                        size_t shares_len, uint64_t paper, uint8_t threshold,
                         const uint8_t *password, size_t password_len,
                         uint8_t *out_restores);
 
+/* ABI 47: a split backup's paper share, kept in the core under the number
+   kc_slip39_backup gave. Its words are drawn as kc_phrase_draw_word draws
+   (20 or 33 of them, 4 to 8 letters each), spelled only for a screen reader
+   (kc_paper_word_text), and compared here: within 0 asks whether text is the
+   share, 1 whether text holds it anywhere (a clipboard). Case and spacing
+   folded, the whole share compared, nothing said of which word differs.
+   kc_paper_close and kc_close_all erase it. */
+int32_t kc_paper_word_count(uint64_t paper, uint8_t *out_count);
+int32_t kc_paper_draw_word(uint64_t paper, uint8_t index, const uint8_t *sheet,
+                           size_t sheet_len, uint16_t cell_w, uint16_t cell_h,
+                           uint32_t rgba, uint8_t *out, size_t out_len);
+int32_t kc_paper_word_text(uint64_t paper, uint8_t index, uint8_t *out,
+                           size_t out_cap, size_t *out_len);
+int32_t kc_paper_compare(uint64_t paper, const uint8_t *text, size_t text_len,
+                         uint8_t within, uint8_t *out_found);
+/* ABI 49: kc_paper_compare's "is it the share", with the words typed back on
+   the app's own keyboard into SLIP-39 entry entry (kc_entry_new(2)) -
+   neither side crosses. The entry is left as it is; a phrase's entry is
+   KC_ERR_KIND. */
+int32_t kc_paper_compare_entry(uint64_t paper, uint64_t entry,
+                               uint8_t *out_found);
+int32_t kc_paper_close(uint64_t paper);
+
+/* ABI 48: what a person types for a phrase (list 1, BIP-39) or a share
+   (list 2, SLIP-39), kept in the core under the number kc_entry_new gave.
+   kc_entry_key adds a letter a-z, a space (finishes the word being typed) or
+   8 (backspace); a ninth letter, a word past the list's most (24 or 33) or
+   any other byte is KC_ERR_ARGUMENT and changes nothing. kc_entry_paste
+   replaces it with UTF-8 text, folded (ASCII case, white space and the en
+   dash), refused whole and leaving the entry as it was when it holds
+   anything else. kc_entry_counts gives the words and how many of the list's
+   words begin as the one being typed does (at most 4); kc_entry_word_state 1
+   on the list, 2 not, 0 being typed and some word begins so. kc_entry_draw
+   draws (which 0) a typed word or (which 1) a suggestion as
+   kc_phrase_draw_word draws; kc_entry_text spells one, for a screen reader
+   only. kc_entry_take_suggestion puts a suggestion in place of the word being
+   typed and finishes it. kc_entry_open opens a session on a phrase's entry
+   (KC_ERR_PHRASE when the words are not one, KC_ERR_KIND for a share's) and
+   leaves the entry as it is. kc_entry_close and kc_close_all erase it. */
+int32_t kc_entry_new(uint8_t list, uint64_t *out_entry);
+int32_t kc_entry_key(uint64_t entry, uint8_t key);
+int32_t kc_entry_paste(uint64_t entry, const uint8_t *text, size_t text_len);
+int32_t kc_entry_clear(uint64_t entry);
+int32_t kc_entry_counts(uint64_t entry, uint8_t *out_count,
+                        uint8_t *out_suggestions);
+int32_t kc_entry_word_state(uint64_t entry, uint8_t index, uint8_t *out_state);
+int32_t kc_entry_draw(uint64_t entry, uint8_t which, uint8_t index,
+                      const uint8_t *sheet, size_t sheet_len, uint16_t cell_w,
+                      uint16_t cell_h, uint32_t rgba, uint8_t *out,
+                      size_t out_len);
+int32_t kc_entry_text(uint64_t entry, uint8_t which, uint8_t index,
+                      uint8_t *out, size_t out_cap, size_t *out_len);
+int32_t kc_entry_take_suggestion(uint64_t entry, uint8_t index);
+int32_t kc_entry_open(uint64_t entry, uint64_t *out_handle);
+int32_t kc_entry_close(uint64_t entry);
+
+/* ABI 49: the share a SLIP-39 entry holds, read as decode_share reads it
+   (checksum and padding first), its fields - never its value - written to
+   out: the identifier's two bytes, high first; extendable; the iteration
+   exponent; the group's index, threshold and count; the member's index and
+   threshold. Words that are not a share are KC_ERR_SHARE; a phrase's entry
+   KC_ERR_KIND; out shorter than KC_SHARE_FIELDS KC_ERR_ARGUMENT. The entry
+   is left as it is. */
+#define KC_SHARE_FIELDS 9
+int32_t kc_entry_share(uint64_t entry, uint8_t *out, size_t out_len);
+
+/* ABI 50 (8c-3): a private key typed on the app's own keyboard. kc_entry_new
+   with list 3 opens a key entry: kc_entry_key takes '!' to '~' and 8 (a
+   space changes nothing, a character past 320 is KC_ERR_ARGUMENT);
+   kc_entry_paste takes printable ASCII and drops white space and U+FEFF
+   anywhere, refusing anything else whole. Its "words" are its text eight
+   characters at a time, drawn from a sheet of the 94 glyphs '!' to '~' in
+   order (a word entry's sheet has the 26 letters), with no suggestions.
+   kc_entry_length gives how many bytes an entry holds.
+
+   kc_entry_open_key reads a key entry as form and opens a one-key session on
+   it for curve, as kc_open_key does: neither the text nor the key crosses.
+   Forms and the curves they take: HEX (EVM, TRON), SOLANA (a keypair, its
+   public half checked), WIF (Zcash), BITCOIN (ImportedBitcoinKey.parse's
+   forms); any other pair is KC_ERR_ARGUMENT. out_detail (KC_KEY_DETAIL
+   bytes, zeroed first): on success for Bitcoin, [1] compressed, [2] the type
+   stated (0 none, 1 Legacy, 2 wrapped SegWit, 3 native SegWit), [3] how (0
+   not at all, 1 Electrum's prefix, 2 its 3.0 version byte); on
+   KC_ERR_KEY_TEXT, [0] a KC_KEY_PROBLEM_ code. A key out of range is
+   KC_ERR_KEY, a word entry KC_ERR_KIND. The entry is left as it is. */
+#define KC_ERR_KEY_TEXT 19
+#define KC_KEY_FORM_HEX 1
+#define KC_KEY_FORM_SOLANA 2
+#define KC_KEY_FORM_WIF 3
+#define KC_KEY_FORM_BITCOIN 4
+#define KC_KEY_DETAIL 4
+#define KC_KEY_PROBLEM_NOT_THIS_FORMAT 1
+#define KC_KEY_PROBLEM_KEYPAIR_MISMATCH 2
+#define KC_KEY_PROBLEM_NOT_A_KEY 10
+#define KC_KEY_PROBLEM_TEST_NETWORK 11
+#define KC_KEY_PROBLEM_NOT_BITCOIN 12
+#define KC_KEY_PROBLEM_UNKNOWN_FORM 13
+#define KC_KEY_PROBLEM_SCRIPT 14
+#define KC_KEY_PROBLEM_SEGWIT_NEEDS_COMPRESSED 15
+#define KC_KEY_PROBLEM_ENCRYPTED 16
+#define KC_KEY_PROBLEM_MINI_KEY 17
+#define KC_KEY_PROBLEM_BARE_HEX 18
+#define KC_KEY_PROBLEM_EXTENDED_KEY 19
+#define KC_KEY_PROBLEM_ADDRESS 20
+int32_t kc_entry_length(uint64_t entry, uint16_t *out_length);
+int32_t kc_entry_open_key(uint64_t entry, uint8_t form, int32_t curve,
+                          uint64_t *out_handle, uint8_t *out_detail,
+                          size_t out_detail_len);
+
 /* Phase 7b, the restore in the core. kc_slip39_restore opens the sealed
-   bodies in shares (a JSON list, any version) and the typed shares in extra
-   (a JSON list of strings) under password, needs the most any opened body
+   bodies in shares (a JSON list, any version) and the share typed into
+   SLIP-39 entry entry (0: none; ABI 49 - before, the typed words as a JSON
+   list of strings) under password, needs the most any opened body
    says (at least min_threshold), tries every set until one recombines to a
    phrase's entropy, and opens a session on it: the phrase is never text.
    *out_needed and *out_read: how many were needed and distinct ones read.
    Too few: KC_ERR_SHARE_PASSWORD when a copy failed its tag, else
    KC_ERR_SHARE_ALTERED when one disagreed with its labels, else KC_ERR_SHARE;
-   no set restoring: KC_ERR_SHARE. *out_handle is 0 on any refusal. */
+   no set restoring: KC_ERR_SHARE. A phrase's entry is KC_ERR_KIND, an unknown
+   one KC_ERR_HANDLE. *out_handle is 0 on any refusal. */
 #define KC_ERR_SHARE_PASSWORD 16
 #define KC_ERR_SHARE_ALTERED 17
 #define KC_ERR_SHARE 18
 int32_t kc_slip39_restore(const uint8_t *shares, size_t shares_len,
-                          const uint8_t *extra, size_t extra_len,
-                          uint8_t min_threshold, const uint8_t *password,
+                          uint64_t entry, uint8_t min_threshold,
+                          const uint8_t *password,
                           size_t password_len, uint64_t *out_handle,
                           uint8_t *out_needed, uint8_t *out_read);
 
@@ -255,6 +396,14 @@ int32_t kc_open_sealed_key(int32_t curve, const uint8_t *sealed,
 int32_t kc_seal_phrase(uint64_t handle, const uint8_t *key, size_t key_len,
                        uint8_t *out, size_t out_cap, size_t *out_len);
 
+/* ABI 50: the key one-key session handle holds, sealed under key (32 bytes)
+   in the same layout - the record kc_open_sealed_key opens - written to out.
+   *out_len: KC_SEALED_KEY_LEN; out_cap short of it is KC_ERR_BUFFER. A
+   phrase's session is KC_ERR_KIND. */
+#define KC_SEALED_KEY_LEN 60
+int32_t kc_seal_key(uint64_t handle, const uint8_t *key, size_t key_len,
+                    uint8_t *out, size_t out_cap, size_t *out_len);
+
 /* One imported key (O22): every call for its curve reads it at "m" alone.
    On any refusal *out_handle is 0. */
 int32_t kc_open_key(int32_t curve, const uint8_t *secret, size_t secret_len,
@@ -264,6 +413,10 @@ int32_t kc_close(uint64_t handle);
 
 /* Returns how many handles were open. */
 uint64_t kc_close_all(void);
+
+/* kc_close_all for a Dart NativeFinalizer; the token is not read. Attached
+   once by the app's main isolate, so its end closes every session. */
+void kc_close_all_at_isolate_end(void *token);
 
 int32_t kc_secp256k1_public_key(uint64_t handle, const uint8_t *path,
                                 size_t path_len, int32_t format, uint8_t *out,
@@ -446,12 +599,14 @@ int32_t kc_zcash_sign_transaction(uint64_t handle, const uint8_t *request,
 /* The screen shows what the core read: request, in
    kc_zcash_sign_transaction's layout — the unsigned version 5 transaction
    (transparent only, no lock time, an expiry, the module's sequence, empty
-   scriptSigs), the coin each input spends, how each recipient was written,
-   the fee the difference — every input the signing key's own coin, read for
-   the review as UTF-8 JSON: the inputs, the outputs with their t1, t3 or
-   tex1 addresses, which the core spells, and whether each is change, the sum
-   sent, the sum spent, the fee, the expiry height, the transaction id and
-   the signature digests; and kept. *out_len receives the length; with out
+   scriptSigs), the coin each input spends, how each recipient was written
+   (2: a memo, an OP_RETURN worth nothing of 1 to 80 printable bytes, once,
+   beside a payment; ABI 43), the fee the difference — every input the
+   signing key's own coin, read for the review as UTF-8 JSON: the inputs, the
+   outputs with their t1, t3 or tex1 addresses, which the core spells, and
+   whether each is change, the memo, the sum sent, the sum spent, the fee,
+   the expiry height, the transaction id and the signature digests; and
+   kept. *out_len receives the length; with out
    null or out_cap shorter, KC_ERR_BUFFER and nothing else written or kept. */
 int32_t kc_zcash_read_transaction(uint64_t handle, const uint8_t *request,
                                   size_t request_len, uint8_t *out,
@@ -680,6 +835,19 @@ int32_t kc_cardano_read_transaction(uint64_t handle, const uint8_t *body,
                                     size_t body_len, const uint8_t *signers,
                                     size_t signers_len, uint8_t *out,
                                     size_t out_cap, size_t *out_len);
+
+/* A Maya deposit out of Cardano, read and kept as kc_cardano_read_transaction
+ * reads and keeps a send: body carries a fifth key, the auxiliary data's
+ * BLAKE2b-256 (7), and aux - the auxiliary data, beside the body - must hash
+ * to it and be exactly a CIP-20 message, {674: {"msg": [text, ...]}}, one to
+ * eight texts of one to 64 printable ASCII bytes. The reading carries memo,
+ * their join. Any other body or aux, or a hash that does not match:
+ * KC_ERR_TRANSACTION (ABI 44). */
+int32_t kc_cardano_read_deposit(uint64_t handle, const uint8_t *body,
+                                size_t body_len, const uint8_t *aux,
+                                size_t aux_len, const uint8_t *signers,
+                                size_t signers_len, uint8_t *out,
+                                size_t out_cap, size_t *out_len);
 
 /* A Filecoin message's CBOR, whose CID's BLAKE2b-256 its signature is over,
  * read for the review screen as UTF-8 JSON: the recipient and the sender as

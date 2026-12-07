@@ -1203,6 +1203,25 @@ fn close_all_closes_every_handle() {
     assert_eq!(kc_close_all(), 0);
 }
 
+/// The end of the app's main isolate (5 December 2026): whatever is open —
+/// a phrase's session, a key's, what was being typed — is closed, whatever
+/// the token, as the lock would close it.
+#[test]
+fn the_isolate_end_closes_what_the_lock_would() {
+    let _abi = abi();
+    let phrase = open(ABANDON.as_bytes()).unwrap();
+    let typing = entry_new(3);
+    assert_eq!(entry_type(typing, "ab"), Ok(()));
+    let mut token = 7u8;
+    kc_close_all_at_isolate_end((&mut token as *mut u8).cast());
+    assert_eq!(export(phrase, EVM_0), Err(KC_ERR_HANDLE));
+    assert_ne!(kc_entry_key(typing, b'c'), KC_OK);
+    assert_eq!(kc_close_all(), 0);
+    // A second end, with nothing open and no token, is nothing.
+    kc_close_all_at_isolate_end(std::ptr::null_mut());
+    assert_eq!(kc_close_all(), 0);
+}
+
 // --- Refusals --------------------------------------------------------------
 
 /// Text that is not a phrase in the form the wallet stores, each with why.
@@ -1344,8 +1363,26 @@ fn the_abi_version_is_the_one_the_binding_expects() {
     // 38 since phase 7a: `kc_slip39_backup` and `kc_slip39_check`; 39 since
     // 7b: `kc_slip39_restore` and `kc_matches_session`. 41 since Zcash came
     // back on the core (15 November 2026): `kc_zcash_read_transaction`,
-    // `kc_zcash_sign_transaction` and `KC_CURVE_SECP256K1_ZCASH`.
-    assert_eq!(kc_abi_version(), 41);
+    // `kc_zcash_sign_transaction` and `KC_CURVE_SECP256K1_ZCASH`. 42 since an
+    // export this published core does not carry (17 November 2026). 43 since
+    // a Zcash request's output may be a memo
+    // (19 November 2026): spelling 2 of `kc_zcash_sign_transaction`. 44 since
+    // a Maya deposit out of Cardano (the same day): `kc_cardano_read_deposit`.
+    // 45 since a phrase is made in the core (30 November 2026):
+    // `kc_generate_phrase`. 46 since its words are drawn here (step 2, 3
+    // December 2026): `kc_phrase_word_count`, `kc_phrase_draw_word`,
+    // `kc_phrase_word_text` and the five `kc_quiz_*` calls. 47 since a split
+    // backup's paper share is kept here (step 2b, 4 December 2026): the five
+    // `kc_paper_*` calls, `kc_slip39_backup`'s number in place of the words,
+    // and `kc_slip39_check`'s paper argument. 48 since what a person types is
+    // kept here (step 3): the eleven `kc_entry_*` calls. 49 since a share
+    // is typed there too (8c-2): `kc_entry_share`, `kc_paper_compare_entry`,
+    // and `kc_slip39_restore`'s entry in place of typed words. 50 since a
+    // private key is typed there too and sealed here (8c-3): `kc_entry_length`,
+    // `kc_entry_open_key`, `kc_seal_key`, and list 3 a key's entry. 51 since
+    // the end of the app's main isolate closes everything (5 December 2026):
+    // `kc_close_all_at_isolate_end`.
+    assert_eq!(kc_abi_version(), 51);
 }
 
 // --- Starknet ----------------------------------------------------------------
@@ -1449,7 +1486,7 @@ fn a_cardano_signature_verifies_against_the_key_reported_for_its_path() {
             }
             let ttl = 1_000_000 + u64::from(account) * 100 + role * 10 + index;
             let body = cardano_body(&[([0x52; 32], ttl)], &[(&[0x61; 29], 2_000_000)], 170_000, ttl);
-            let (_, hash) = crate::cardano::reading(&body).unwrap();
+            let (_, hash) = crate::cardano::reading(&body, None).unwrap();
             read_cardano_as(handle, &body, &[&at]).unwrap();
             let signature = cd_sign(handle, &at, &hash).unwrap();
             verifying
@@ -1708,8 +1745,15 @@ fn found_below(secrets: &[Vec<u8>]) -> Option<usize> {
     for secret in secrets {
         let reversed: Vec<u8> = secret.iter().rev().copied().collect();
         for form in [secret, &reversed] {
-            needles.extend(form.chunks(16).map(<[u8]>::to_vec));
+            // Whole quarters, and a secret whose length is no multiple of 16
+            // (a phrase or a share as text) by its last sixteen bytes as well,
+            // so every needle is sixteen bytes long.
+            needles.extend(form.chunks_exact(16).map(<[u8]>::to_vec));
+            if form.len() % 16 != 0 && form.len() > 16 {
+                needles.push(form[form.len() - 16..].to_vec());
+            }
         }
+        assert!(needles.iter().all(|n| n.len() == 16), "a secret shorter than sixteen bytes");
     }
     let marker = 0u8;
     let top = core::hint::black_box(&marker as *const u8) as usize;
@@ -1949,7 +1993,7 @@ fn cardano_calls_leave_no_key_on_the_stack() {
     scrub::stack();
     // A body of its own, read, so that the key at the module's path signs.
     let body = cardano_body(&[([0x51; 32], 0)], &[(&[0x61; 29], 5_000_000)], 170_000, 9_100_000);
-    let (_, hash) = crate::cardano::reading(&body).unwrap();
+    let (_, hash) = crate::cardano::reading(&body, None).unwrap();
     // The reading derives the signer's key too, to name its hash.
     let read = below(|| read_cardano_as(handle, &body, &[CARDANO_0]).unwrap());
     assert_eq!(found_below(&secrets), None, "after a reading");
@@ -2109,6 +2153,11 @@ fn stack_use_is_well_inside_the_scrub() {
     });
     measure("a phrase's seed and entropy", &|| {
         core::hint::black_box(keys::phrase_secrets(LEGAL.as_bytes()).unwrap());
+    });
+    measure("a phrase made from the system's random bytes", &|| {
+        let mut entropy = Zeroizing::new([0u8; 32]);
+        keys::fill_random(&mut entropy[..16]).unwrap();
+        core::hint::black_box(keys::entropy_secrets(&entropy[..16]).unwrap());
     });
     let transaction = EvmTx::sample(7, true);
     let (unsigned, expected) = (transaction.unsigned(), transaction.expected());
@@ -6515,6 +6564,234 @@ fn a_cosmos_sign_doc_is_read_with_its_facts() {
     assert_eq!(read_cosmos(&doc).unwrap()["messages"][0]["decoded"], serde_json::Value::Null);
 }
 
+/// A THORChain `SignDoc` with one message of `types.*`, on [chain].
+fn thor_doc(type_url: &[u8], message: &[u8], chain: &[u8]) -> Vec<u8> {
+    let any = [pb_bytes(1, type_url), pb_bytes(2, message)].concat();
+    let fee = pb_int(2, 6_000_000);
+    let auth = pb_bytes(2, &fee);
+    [pb_bytes(1, &pb_bytes(1, &any)), pb_bytes(2, &auth), pb_bytes(3, chain), pb_int(4, 7)].concat()
+}
+
+#[test]
+fn thorchain_send_and_deposit_are_read_on_thorchain_alone() {
+    let _abi = abi();
+    // THORChain's reserve module account, `thor1dheycdevq39qlkxs2a6wuuzyn4aqxhve4qxtxt`
+    // (read from its node on 18 November 2026), its 20 bytes decoded from that
+    // bech32 — an independent check of the encoder here.
+    let reserve: [u8; 20] = [
+        0x6d, 0xf2, 0x4c, 0x37, 0x2c, 0x04, 0x4a, 0x0f, 0xd8, 0xd0, 0x57, 0x74, 0xee, 0x70, 0x44,
+        0x9d, 0x7a, 0x03, 0x5d, 0x99,
+    ];
+    let other = [0x11u8; 20];
+    let send = [pb_bytes(1, &other), pb_bytes(2, &reserve), pb_bytes(3, &coin_bytes("rune", "150000000"))].concat();
+    let reading = read_cosmos(&thor_doc(b"/types.MsgSend", &send, b"thorchain-1")).unwrap();
+    let decoded = &reading["messages"][0]["decoded"];
+    assert_eq!(decoded["kind"], "thorchainSend");
+    assert_eq!(decoded["to"], "thor1dheycdevq39qlkxs2a6wuuzyn4aqxhve4qxtxt");
+    assert_eq!(decoded["amount"], serde_json::json!([{"denom": "rune", "amount": "150000000"}]));
+    assert_eq!(reading["fee"], serde_json::json!({"amount": [], "gasLimit": "6000000", "payer": null, "granter": null}));
+
+    let asset = [pb_bytes(1, b"THOR"), pb_bytes(2, b"RUNE"), pb_bytes(3, b"RUNE")].concat();
+    let coin = [pb_bytes(1, &asset), pb_bytes(2, b"250000000")].concat();
+    let memo = b"=:b:bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq:0/1/0";
+    let deposit = [pb_bytes(1, &coin), pb_bytes(2, memo), pb_bytes(3, &reserve)].concat();
+    let reading = read_cosmos(&thor_doc(b"/types.MsgDeposit", &deposit, b"thorchain-1")).unwrap();
+    assert_eq!(
+        reading["messages"][0]["decoded"],
+        serde_json::json!({
+            "kind": "thorchainDeposit",
+            "coins": [{"asset": "THOR.RUNE", "ticker": "RUNE", "synth": false, "trade": false,
+                       "secured": false, "amount": "250000000", "decimals": null}],
+            "memo": std::str::from_utf8(memo).unwrap(),
+            "signer": "thor1dheycdevq39qlkxs2a6wuuzyn4aqxhve4qxtxt",
+        })
+    );
+
+    // And on another chain, nothing.
+    let hub = read_cosmos(&thor_doc(b"/types.MsgSend", &send, b"cosmoshub-4")).unwrap();
+    assert_eq!(hub["messages"][0]["decoded"], serde_json::Value::Null);
+    // An address that is not 20 bytes, a deposit with a salt, or a field of
+    // its own is not decoded — and a screen then has nothing to show.
+    let short = [pb_bytes(1, &other[..19]), pb_bytes(2, &reserve), pb_bytes(3, &coin_bytes("rune", "1"))].concat();
+    let salted = [pb_bytes(1, &coin), pb_bytes(2, memo), pb_bytes(3, &reserve), pb_bytes(4, b"x")].concat();
+    let odd_asset = [pb_bytes(1, &[asset.clone(), pb_int(9, 1)].concat()), pb_bytes(2, b"1")].concat();
+    let odd = [pb_bytes(1, &odd_asset), pb_bytes(2, memo), pb_bytes(3, &reserve)].concat();
+    for (name, url, message) in [
+        ("a 19-byte sender", &b"/types.MsgSend"[..], short),
+        ("a salt", &b"/types.MsgDeposit"[..], salted),
+        ("an asset field no deposit names", &b"/types.MsgDeposit"[..], odd),
+    ] {
+        let reading = read_cosmos(&thor_doc(url, &message, b"thorchain-1")).unwrap();
+        assert_eq!(reading["messages"][0]["decoded"], serde_json::Value::Null, "{name}");
+    }
+}
+
+/// Two THORChain transactions of 18 November 2026, their bytes read from its
+/// node (`/tx?hash=` of Liquify's RPC gateway): the body and auth info of the
+/// send `7810CD5B…D299AA` at height 28,725,562, and the `MsgDeposit` of the swap
+/// `7D754223…5C80FE` — the decoded views its node gave beside them are what the
+/// core must say.
+const THOR_SEND_BODY: &str = "0a490a0e2f74797065732e4d736753656e6412370a144477fdbc7432d87cd44a2735a407994861f4927e12144477fdbc7432d87cd44a2735a407994861f4927e1a090a0472756e65120131";
+const THOR_SEND_AUTH: &str = "0a520a460a1f2f636f736d6f732e63727970746f2e736563703235366b312e5075624b657912230a2103ea6bd7c9db63880a2e177ee94a7bbf8f02936602f7f84aeee38875e2f7353eca12040a02080118fea43d12051080e1eb17";
+const THOR_DEPOSIT_ANY: &str = "0a112f74797065732e4d73674465706f73697412ab010a210a120a0454484f52120452554e451a0452554e45120b343032303637373030373012703d3a4554487e4441492d3058364231373534373445383930393443343444413938423935344545444541433439353237314430463a74686f723136366e3477353033396d65756c666133703679646736307665367565616337746c74306a77733a32313931303139333131382f302f311a14d6a75751f12ef3cfa7b10e88d469ecceb99ee3cb";
+
+#[test]
+fn thorchain_mainnet_transactions_are_read_as_its_node_reads_them() {
+    let _abi = abi();
+    let unhex = |h: &str| -> Vec<u8> { (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect() };
+    let doc = [
+        pb_bytes(1, &unhex(THOR_SEND_BODY)),
+        pb_bytes(2, &unhex(THOR_SEND_AUTH)),
+        pb_bytes(3, b"thorchain-1"),
+        pb_int(4, 156_968),
+    ]
+    .concat();
+    let reading = read_cosmos(&doc).unwrap();
+    assert_eq!(
+        reading["messages"][0]["decoded"],
+        serde_json::json!({
+            "kind": "thorchainSend",
+            "from": "thor1g3mlm0r5xtv8e4z2yu66gpuefpslfyn799e8ya",
+            "to": "thor1g3mlm0r5xtv8e4z2yu66gpuefpslfyn799e8ya",
+            "amount": [{"denom": "rune", "amount": "1"}],
+        })
+    );
+    assert_eq!(reading["fee"], serde_json::json!({"amount": [], "gasLimit": "50000000", "payer": null, "granter": null}));
+    assert_eq!(reading["signers"][0]["sequence"], "1004158");
+
+    let body = [pb_bytes(1, &unhex(THOR_DEPOSIT_ANY))].concat();
+    let doc = [pb_bytes(1, &body), pb_bytes(2, &unhex(THOR_SEND_AUTH)), pb_bytes(3, b"thorchain-1"), pb_int(4, 1)].concat();
+    assert_eq!(
+        read_cosmos(&doc).unwrap()["messages"][0]["decoded"],
+        serde_json::json!({
+            "kind": "thorchainDeposit",
+            "coins": [{"asset": "THOR.RUNE", "ticker": "RUNE", "synth": false, "trade": false,
+                       "secured": false, "amount": "40206770070", "decimals": null}],
+            "memo": "=:ETH~DAI-0X6B175474E89094C44DA98B954EEDEAC495271D0F:thor166n4w5039meulfa3p6ydg60ve6ueac7tlt0jws:21910193118/0/1",
+            "signer": "thor166n4w5039meulfa3p6ydg60ve6ueac7tlt0jws",
+        })
+    );
+}
+
+/// A swap read off Osmosis on 20 November 2026 (`D1D57F59…94A4`, height
+/// 75,649,302, Tendermint's `/tx?hash=` of `rpc.osmosis.zone`): its body — one
+/// pool manager `MsgSwapExactAmountOut` of two hops — and its auth info.
+const OSMO_SWAP_BODY: &str = "0aa4020a322f6f736d6f7369732e706f6f6c6d616e616765722e763162657461312e4d7367537761704578616374416d6f756e744f757412ed010a2b6f736d6f317861646570737a38777772633268396c386c6a383838383877303435613763306c6573357538124908a60512446962632f44313839333335433645344136384235313343313041423232374246314331443338433734363736363237384241334545423446423134313234463144383538120a0895091205756f736d6f1a0735303732343431225e0a446962632f39354339423538373046393545323141323432453641463941444342314632313245453441383835353038373232364333364642453433464334314137374238121631333331303030303030303030303030303030303030";
+const OSMO_SWAP_AUTH: &str = "0a520a460a1f2f636f736d6f732e63727970746f2e736563703235366b312e5075624b657912230a21034275eda501211d86d24439ed0294d684610f584ebf4bef98d228c186a2813e8712040a02080118c2f10212140a0e0a05756f736d6f1205323233323710f0a31e";
+
+/// An ICS-20 transfer read off Osmosis the same day (`F709DCBB…3703`, height
+/// 75,649,419): its body — one `MsgTransfer` and the memo "Withdraw XPLA" —
+/// and its auth info.
+const OSMO_TRANSFER_BODY: &str = "0a8a020a292f6962632e6170706c69636174696f6e732e7472616e736665722e76312e4d73675472616e7366657212dc010a087472616e73666572120c6368616e6e656c2d313633341a5e0a446962632f39354339423538373046393545323141323432453641463941444342314632313245453441383835353038373232364333364642453433464334314137374238121639343638303030303030303030303030303030303030222b6f736d6f313732686d7a706630633539747a357366766d77753967777379683876716470656d6e757235632a2b78706c61313732686d7a706630633539747a357366766d77753967777379683876716470656430683066653880e0e5b68eb3f3f418120d57697468647261772058504c41";
+const OSMO_TRANSFER_AUTH: &str = "0a520a460a1f2f636f736d6f732e63727970746f2e736563703235366b312e5075624b657912230a21022d108e384ca7bcc61669262a16522d3ea131aefd9a029a5d5035218231a156ac12040a02080118dfcf0712150a0f0a05756f736d6f120631303030303010a0c21e";
+
+#[test]
+fn an_osmosis_swap_and_its_transfer_home_are_read_as_osmosis_reads_them() {
+    let _abi = abi();
+    let unhex = |h: &str| -> Vec<u8> { (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect() };
+    let doc = |body: &[u8], auth: &str, chain: &[u8]| {
+        [pb_bytes(1, body), pb_bytes(2, &unhex(auth)), pb_bytes(3, chain), pb_int(4, 1)].concat()
+    };
+    let swap = read_cosmos(&doc(&unhex(OSMO_SWAP_BODY), OSMO_SWAP_AUTH, b"osmosis-1")).unwrap();
+    let swap_read = serde_json::json!({
+        "kind": "osmosisSwapExactAmountOut",
+        "sender": "osmo1xadepsz8wwrc2h9l8lj88888w045a7c0les5u8",
+        "routes": [
+            {"poolId": "678", "tokenInDenom": "ibc/D189335C6E4A68B513C10AB227BF1C1D38C746766278BA3EEB4FB14124F1D858"},
+            {"poolId": "1173", "tokenInDenom": "uosmo"},
+        ],
+        "tokenInMaxAmount": "5072441",
+        "tokenOut": {"denom": "ibc/95C9B5870F95E21A242E6AF9ADCB1F212EE4A8855087226C36FBE43FC41A77B8",
+                     "amount": "1331000000000000000000"},
+    });
+    assert_eq!(swap["messages"][0]["decoded"], swap_read);
+    assert_eq!(swap["signers"][0]["sequence"], "47298");
+    // On another chain the pool manager's message is not decoded.
+    assert!(read_cosmos(&doc(&unhex(OSMO_SWAP_BODY), OSMO_SWAP_AUTH, b"cosmoshub-4")).unwrap()["messages"][0]["decoded"].is_null());
+
+    let transfer = read_cosmos(&doc(&unhex(OSMO_TRANSFER_BODY), OSMO_TRANSFER_AUTH, b"osmosis-1")).unwrap();
+    let transfer_read = serde_json::json!({
+        "kind": "ibcTransfer",
+        "sourcePort": "transfer",
+        "sourceChannel": "channel-1634",
+        "token": {"denom": "ibc/95C9B5870F95E21A242E6AF9ADCB1F212EE4A8855087226C36FBE43FC41A77B8",
+                  "amount": "9468000000000000000000"},
+        "sender": "osmo172hmzpf0c59tz5sfvmwu9gwsyh8vqdpemnur5c",
+        "receiver": "xpla172hmzpf0c59tz5sfvmwu9gwsyh8vqdped0h0fe",
+        "timeoutHeight": null,
+        "timeoutTimestamp": "1795191983075586048",
+        "memo": "",
+    });
+    assert_eq!(transfer["messages"][0]["decoded"], transfer_read);
+    assert_eq!(transfer["memo"], "Withdraw XPLA");
+    // A transfer is read on any chain, as a bank send is.
+    assert_eq!(
+        read_cosmos(&doc(&unhex(OSMO_TRANSFER_BODY), OSMO_TRANSFER_AUTH, b"cosmoshub-4")).unwrap()["messages"][0]["decoded"],
+        transfer_read
+    );
+
+    // **The wallet's own transaction**: our fee, the swap and the transfer in
+    // one body, each message as the chain wrote it — read in that order.
+    let any_of = |body: &str| -> Vec<u8> {
+        let body = unhex(body);
+        // The body's first field is the message's `Any`, length-prefixed.
+        let (len, at) = {
+            let (mut v, mut shift, mut i) = (0usize, 0, 1);
+            loop {
+                let b = body[i];
+                v |= ((b & 0x7f) as usize) << shift;
+                i += 1;
+                if b < 0x80 { break (v, i); }
+                shift += 7;
+            }
+        };
+        body[at..at + len].to_vec()
+    };
+    let fee = [
+        pb_bytes(1, b"/cosmos.bank.v1beta1.MsgSend"),
+        pb_bytes(2, &[
+            pb_bytes(1, b"osmo1xadepsz8wwrc2h9l8lj88888w045a7c0les5u8"),
+            pb_bytes(2, b"osmo172hmzpf0c59tz5sfvmwu9gwsyh8vqdpemnur5c"),
+            pb_bytes(3, &[pb_bytes(1, b"uosmo"), pb_bytes(2, b"750000")].concat()),
+        ].concat()),
+    ].concat();
+    let body = [pb_bytes(1, &fee), pb_bytes(1, &any_of(OSMO_SWAP_BODY)), pb_bytes(1, &any_of(OSMO_TRANSFER_BODY))].concat();
+    let three = read_cosmos(&doc(&body, OSMO_SWAP_AUTH, b"osmosis-1")).unwrap();
+    assert_eq!(three["messages"][0]["decoded"]["kind"], "send");
+    assert_eq!(three["messages"][0]["decoded"]["amount"], serde_json::json!([{"denom": "uosmo", "amount": "750000"}]));
+    assert_eq!(three["messages"][1]["decoded"], swap_read);
+    assert_eq!(three["messages"][2]["decoded"], transfer_read);
+
+    // A field the swap does not name leaves it undecoded rather than read in part.
+    let swap_value = {
+        let any = any_of(OSMO_SWAP_BODY);
+        // The `Any`'s value is its second field: after the type URL.
+        let url_len = any[1] as usize;
+        let rest = &any[2 + url_len..];
+        assert_eq!(rest[0], 0x12);
+        let (len, at) = { let (mut v, mut shift, mut i) = (0usize, 0, 1); loop { let b = rest[i]; v |= ((b & 0x7f) as usize) << shift; i += 1; if b < 0x80 { break (v, i); } shift += 7; } };
+        rest[at..at + len].to_vec()
+    };
+    let widened = [swap_value.clone(), pb_bytes(9, b"x")].concat();
+    let extra = [pb_bytes(1, b"/osmosis.poolmanager.v1beta1.MsgSwapExactAmountOut"), pb_bytes(2, &widened)].concat();
+    let one = [pb_bytes(1, &extra)].concat();
+    assert!(read_cosmos(&doc(&one, OSMO_SWAP_AUTH, b"osmosis-1")).unwrap()["messages"][0]["decoded"].is_null());
+    // And a route of no hops.
+    let no_hops: Vec<u8> = {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < swap_value.len() {
+            let tag = swap_value[i];
+            let (len, at) = { let (mut v, mut shift, mut j) = (0usize, 0, i + 1); loop { let b = swap_value[j]; v |= ((b & 0x7f) as usize) << shift; j += 1; if b < 0x80 { break (v, j); } shift += 7; } };
+            if tag != 0x12 { out.extend_from_slice(&swap_value[i..at + len]); }
+            i = at + len;
+        }
+        out
+    };
+    let bare = [pb_bytes(1, &[pb_bytes(1, b"/osmosis.poolmanager.v1beta1.MsgSwapExactAmountOut"), pb_bytes(2, &no_hops)].concat())].concat();
+    assert!(read_cosmos(&doc(&bare, OSMO_SWAP_AUTH, b"osmosis-1")).unwrap()["messages"][0]["decoded"].is_null());
+}
+
 #[test]
 fn what_no_cosmos_transaction_of_this_wallet_carries_is_refused() {
     let _abi = abi();
@@ -6562,10 +6839,10 @@ fn a_cosmos_key_signs_only_a_sign_doc_read_for_a_screen() {
     let signature = sign(wallet, COSMOS_0, &digest).unwrap();
     assert_eq!(recovered(&signature, &digest).serialize().to_vec(), key);
     assert_eq!(sign(wallet, COSMOS_0, &digest), Err(KC_ERR_UNSHOWN), "signed once");
-    // Every zone's path — Kava's 459 among them — and no other kind of
-    // signature by such a key; a TRON reading is not a Cosmos one.
+    // Every zone's path — Kava's 459 and THORChain's 931 among them — and no
+    // other kind of signature by such a key; a TRON reading is not a Cosmos one.
     read_cosmos(&doc).unwrap();
-    for at in ["m/44'/118'/0'/0/3", "m/44'/459'/0'/0/0", "m/44'/118'"] {
+    for at in ["m/44'/118'/0'/0/3", "m/44'/459'/0'/0/0", "m/44'/931'/0'/0/0", "m/44'/118'"] {
         assert_eq!(sign(wallet, at, &[7u8; 32]), Err(KC_ERR_UNSHOWN), "{at}");
     }
     assert_eq!(sign_low_r(wallet, COSMOS_0, &digest), Err(KC_ERR_TRANSACTION_ONLY));
@@ -8945,7 +9222,7 @@ fn a_cardano_key_signs_only_a_body_read_for_a_screen() {
     // A body of its own, spending from two addresses, so no other test's
     // reading stands for it: a witness for each of two keys.
     let body = cardano_body(&[([0x53; 32], 0), ([0x54; 32], 1)], &[(&[0x61; 29], 3_000_000)], 175_000, 4242);
-    let (_, hash) = crate::cardano::reading(&body).unwrap();
+    let (_, hash) = crate::cardano::reading(&body, None).unwrap();
     let role_0 = "m/1852'/1815'/0'/0/0";
     let role_1 = "m/1852'/1815'/0'/1/0";
     assert_eq!(cd_sign(wallet, role_0, &hash), Err(KC_ERR_UNSHOWN), "never read");
@@ -9052,6 +9329,171 @@ fn a_cardano_reading_is_written_only_into_a_buffer_that_holds_it() {
     assert_eq!(read(short.as_mut_ptr(), 0, core::ptr::null_mut()), KC_ERR_ARGUMENT);
     assert_eq!(kc_close(wallet), KC_OK);
 }
+
+/// [body] and its auxiliary data [aux] read by `kc_cardano_read_deposit`
+/// below [handle]'s phrase, to be signed by the keys at [paths].
+fn read_cardano_deposit_as(handle: u64, body: &[u8], aux: &[u8], paths: &[&str]) -> Result<serde_json::Value, i32> {
+    let signers = cardano_signers(paths);
+    let mut needed = usize::MAX;
+    let code = unsafe {
+        kc_cardano_read_deposit(
+            handle,
+            body.as_ptr(),
+            body.len(),
+            aux.as_ptr(),
+            aux.len(),
+            signers.as_ptr(),
+            signers.len(),
+            core::ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    if code != KC_ERR_BUFFER {
+        return Err(code);
+    }
+    let mut out = vec![0u8; needed];
+    let mut written = 0usize;
+    let code = unsafe {
+        kc_cardano_read_deposit(
+            handle,
+            body.as_ptr(),
+            body.len(),
+            aux.as_ptr(),
+            aux.len(),
+            signers.as_ptr(),
+            signers.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut written,
+        )
+    };
+    assert_eq!((code, written), (KC_OK, needed));
+    Ok(serde_json::from_slice(&out).unwrap())
+}
+
+/// A CIP-20 message as the module writes a deposit's memo: `{674: {"msg":
+/// [chunk, …]}}`.
+fn cip20(chunks: &[&[u8]]) -> Vec<u8> {
+    let mut b = cbor(5, 1);
+    b.extend(cbor(0, 674));
+    b.extend(cbor(5, 1));
+    b.extend(cbor(3, 3));
+    b.extend(b"msg");
+    b.extend(cbor(4, chunks.len() as u64));
+    for chunk in chunks {
+        b.extend(cbor(3, chunk.len() as u64));
+        b.extend(*chunk);
+    }
+    b
+}
+
+/// [cardano_body]'s body with a fifth key, the auxiliary data's hash.
+fn cardano_deposit_body(inputs: &[([u8; 32], u64)], outputs: &[(&[u8], u64)], fee: u64, ttl: u64, aux_hash: &[u8]) -> Vec<u8> {
+    let mut b = cardano_body(inputs, outputs, fee, ttl);
+    b[0] = 0xa5;
+    b.extend(cbor(0, 7));
+    b.extend(cbor_bytes(aux_hash));
+    b
+}
+
+fn blake2b_256(bytes: &[u8]) -> Vec<u8> {
+    use blake2::Digest as _;
+    blake2::Blake2b::<blake2::digest::consts::U32>::digest(bytes).to_vec()
+}
+
+/// A deposit Maya took on 19 November 2026 (`4164a6bd…01fe`, its status
+/// `success` at Maya's Midgard), read off the chain that day: its auxiliary
+/// data, and the hash its body commits to (key 7).
+const MAYA_ADA_DEPOSIT: (&str, &str, &str) = (
+    "a11902a2a1636d73678178403d3a623a626331717573363066756a74757166657535307a616e733473783776646b306b3978737279756b7071773a323433313737382f312f303a64683a3130",
+    "fcde0a43fcea543a673d531656a35a588ed8e6a7d8e23cd35215505844fe460c",
+    "=:b:bc1qus60fujtuqfeu50zans4sx7vdk0k9xsryukpqw:2431778/1/0:dh:10",
+);
+
+#[test]
+fn a_cardano_deposit_is_read_with_its_memo_and_signed_as_read() {
+    let _abi = abi();
+    // The shape a real deposit carried, read here as Maya read it: the bytes
+    // hash to what its body committed to, and say its memo.
+    let real = hex(MAYA_ADA_DEPOSIT.0);
+    assert_eq!(to_hex(&blake2b_256(&real)), MAYA_ADA_DEPOSIT.1);
+    assert_eq!(crate::cardano::deposit_memo(&real).unwrap(), MAYA_ADA_DEPOSIT.2);
+    assert_eq!(cip20(&[MAYA_ADA_DEPOSIT.2.as_bytes()]), real, "the tests' writer writes what that deposit carried");
+
+    let wallet = open(LEGAL.as_bytes()).unwrap();
+    let vault = hex("6146b119d80f6fdd2ff7eb2a4c1d2687af49ee24fb8e18a639b7fd2997");
+    let fee_to = hex("01724038f8b030597ed190929f13fea3d557138b48c74cafd30d4b6c42876c29f8c45c3fa7d3af0ea45fb2564ace831f70e7d3d5b8c251739a");
+    let change = hex("0114c16d7f43243bd81478e68b9db53a8528fd4fb1078d58d54a7f11241d227aefa4b773149170885aadba30aab3127cc611ddbc4999def61c");
+    let memo = "=:e:0x86d526d6624AbC0178cF7296cD538Ecc080A95F1:1/1/0:smartable-wallet:0";
+    let aux = cip20(&[&memo.as_bytes()[..64], &memo.as_bytes()[64..]]);
+    let body = cardano_deposit_body(
+        &[([7; 32], 0)],
+        &[(&vault, 100_000_000), (&fee_to, 1_500_000), (&change, 48_000_000)],
+        200_000,
+        100_007_200,
+        &blake2b_256(&aux),
+    );
+    let read = read_cardano_deposit_as(wallet, &body, &aux, &[CARDANO_0]).unwrap();
+    assert_eq!(read["memo"], memo, "two chunks, joined");
+    assert_eq!(read["outputs"].as_array().unwrap().len(), 3);
+    assert_eq!(read["outputs"][0]["address"], to_hex(&vault));
+    assert_eq!(read["hash"], format!("0x{}", to_hex(&blake2b_256(&body))));
+    // Kept for its signer, like any reading: the key signs that hash, once.
+    let signature = cd_sign(wallet, CARDANO_0, &blake2b_256(&body)).unwrap();
+    assert_eq!(signature.len(), 64);
+    assert_eq!(cd_sign(wallet, CARDANO_0, &blake2b_256(&body)), Err(KC_ERR_UNSHOWN));
+    // A send is still read without a memo, and a deposit's body is not one.
+    assert!(read_cardano_as(wallet, &hex(CARDANO_BODY.0), &[CARDANO_0]).unwrap().get("memo").is_none());
+    assert_eq!(read_cardano_as(wallet, &body, &[CARDANO_0]), Err(KC_ERR_TRANSACTION));
+    assert_eq!(read_cardano_deposit_as(wallet, &hex(CARDANO_BODY.0), &aux, &[CARDANO_0]), Err(KC_ERR_TRANSACTION));
+    assert_eq!(kc_close(wallet), KC_OK);
+}
+
+#[test]
+fn a_cardano_deposit_the_module_never_writes_is_refused() {
+    let _abi = abi();
+    let wallet = open(LEGAL.as_bytes()).unwrap();
+    let vault = hex("6146b119d80f6fdd2ff7eb2a4c1d2687af49ee24fb8e18a639b7fd2997");
+    let deposit = |_aux: &[u8], hash: &[u8]| cardano_deposit_body(&[([7; 32], 0)], &[(&vault, 100_000_000)], 200_000, 100_007_200, hash);
+    let good = cip20(&[b"=:b:bc1qexample:1/1/0"]);
+    assert!(read_cardano_deposit_as(wallet, &deposit(&good, &blake2b_256(&good)), &good, &[CARDANO_0]).is_ok());
+    let with = |aux: Vec<u8>| (deposit(&aux, &blake2b_256(&aux)), aux);
+    // CIP-20's bytes with only the label changed: `a1`, then the label
+    // (`19 02a2` for 674, four bytes in all), then the rest as written.
+    let label = |label: u64| {
+        let mut b = cbor(5, 1);
+        b.extend(cbor(0, label));
+        b.extend(cip20(&[b"=:a"])[4..].to_vec());
+        b
+    };
+    assert_eq!(label(674), cip20(&[b"=:a"]), "the helper changes the label alone");
+    // `63` then the key's three bytes, at 5 and 6..9.
+    let mut other_key = cip20(&[b"=:a"]);
+    other_key[6..9].copy_from_slice(b"msh");
+    let mut trailing = cip20(&[b"=:a"]);
+    trailing.push(0x00);
+    let nine: Vec<&[u8]> = vec![b"a"; 9];
+    for (why, (body, aux)) in [
+        ("another label, Maya's own 6676", with(label(6676))),
+        ("another label", with(label(675))),
+        ("another key than msg", with(other_key)),
+        ("no chunk", with(cip20(&[]))),
+        ("nine chunks", with(cip20(&nine))),
+        ("an empty chunk", with(cip20(&[b""]))),
+        ("a chunk of 65 bytes", with(cip20(&[&[b'a'; 65]]))),
+        ("a line feed", with(cip20(&[b"=:a\n"]))),
+        ("a byte above ASCII", with(cip20(&["=:é".as_bytes()]))),
+        ("a byte after", with(trailing)),
+        ("two labels", with([&cbor(5, 2)[..], &cip20(&[b"=:a"])[1..], &cbor(0, 1), &cbor(0, 1)].concat())),
+        ("a hash of other data", (deposit(&good, &blake2b_256(b"other")), good.clone())),
+        ("a hash of 31 bytes", (deposit(&good, &blake2b_256(&good)[..31]), good.clone())),
+    ] {
+        assert_eq!(read_cardano_deposit_as(wallet, &body, &aux, &[CARDANO_0]), Err(KC_ERR_TRANSACTION), "{why}");
+    }
+    assert_eq!(kc_close(wallet), KC_OK);
+}
+
 
 // --- Filecoin (O58) ----------------------------------------------------------------
 
@@ -9275,7 +9717,7 @@ fn each_signature_holds_the_sessions_lock_once() {
     let filecoin = filecoin_message(0, &to, &from, 8181, &[0, 1], cbor(0, 600_000), &[0, 0x64], &[], 0, &[]);
     let (_, filecoin_digest) = crate::filecoin::reading(&filecoin).unwrap();
     let body = cardano_body(&[([0x58; 32], 0)], &[(&[0x61; 29], 1_000_000)], 170_000, 8181);
-    let (_, body_hash) = crate::cardano::reading(&body).unwrap();
+    let (_, body_hash) = crate::cardano::reading(&body, None).unwrap();
     let ton = ton_boc(&ton_signing(8181, vec![ton_message(TON_TO, 8181, false, TonCell::default())]));
     let (_, ton_hash) = crate::ton::reading(&ton, &[0; 32]).unwrap();
     for (name, signed, call) in [
@@ -10250,7 +10692,9 @@ fn bodies(made: &serde_json::Value, count: u8) -> serde_json::Value {
     )
 }
 
-fn check(handle: u64, shares: &serde_json::Value, paper: &str, threshold: u8, password: &str) -> Result<bool, i32> {
+/// [`kc_slip39_check`]; [paper] is the number a backup gave its paper share,
+/// 0 for none.
+fn check(handle: u64, shares: &serde_json::Value, paper: u64, threshold: u8, password: &str) -> Result<bool, i32> {
     let shares = serde_json::to_vec(shares).unwrap();
     let mut out = 0xa5u8;
     let code = unsafe {
@@ -10258,8 +10702,7 @@ fn check(handle: u64, shares: &serde_json::Value, paper: &str, threshold: u8, pa
             handle,
             shares.as_ptr(),
             shares.len(),
-            if paper.is_empty() { core::ptr::null() } else { paper.as_ptr() },
-            paper.len(),
+            paper,
             threshold,
             password.as_ptr(),
             password.len(),
@@ -10275,8 +10718,34 @@ fn check(handle: u64, shares: &serde_json::Value, paper: &str, threshold: u8, pa
     }
 }
 
+/// The paper share's number in a backup's JSON.
+fn paper_of(made: &serde_json::Value, index: usize) -> u64 {
+    made[index]["paper"].as_u64().expect("a paper share's number")
+}
+
+/// A paper share's words, through the one door that spells them — a screen
+/// reader's ([`kc_paper_word_text`]).
+fn paper_text(paper: u64) -> Result<String, i32> {
+    let mut count = 0u8;
+    let code = unsafe { kc_paper_word_count(paper, &mut count) };
+    if code != KC_OK {
+        return Err(code);
+    }
+    let mut words = Vec::new();
+    for i in 0..count {
+        let mut out = [0u8; 16];
+        let mut len = usize::MAX;
+        let code = unsafe { kc_paper_word_text(paper, i, out.as_mut_ptr(), out.len(), &mut len) };
+        if code != KC_OK {
+            return Err(code);
+        }
+        words.push(String::from_utf8(out[..len].to_vec()).unwrap());
+    }
+    Ok(words.join(" "))
+}
+
 #[test]
-fn a_backup_made_in_the_core_restores_from_every_pair_and_only_the_paper_share_shows_its_words() {
+fn a_backup_made_in_the_core_restores_from_every_pair_and_no_share_leaves_as_words() {
     let _abi = abi();
     let wallet = open(LEGAL.as_bytes()).unwrap();
     let made = backup(wallet, 2, 3, 1, "a long password", CHEAP_LABELS).unwrap();
@@ -10286,21 +10755,28 @@ fn a_backup_made_in_the_core_restores_from_every_pair_and_only_the_paper_share_s
         assert_eq!(s["m"], i as u64);
         assert_eq!(s["t"], 2);
         assert_eq!(s["set"], shares[0]["set"], "one set");
-        assert_eq!(s.get("w").is_some(), i == 1, "words only for the paper share");
+        assert!(s.get("w").is_none(), "no share's words in the JSON (ABI 47)");
+        assert_eq!(s.get("paper").is_some(), i == 1, "a number only for the paper share");
     }
-    let words = shares[1]["w"].as_str().unwrap();
-    let share = slip39::decode_share(words).unwrap();
+    let paper = paper_of(&made, 1);
+    let words = paper_text(paper).unwrap();
+    let share = slip39::decode_share(&words).unwrap();
     assert_eq!(share.member_index, 1);
     assert_eq!(share.set_id_hex(), shares[1]["set"].as_str().unwrap());
 
     let all = bodies(&made, 3);
-    assert_eq!(check(wallet, &all, "", 2, "a long password"), Ok(true));
-    // Two in the stores and the paper share typed back.
+    assert_eq!(check(wallet, &all, 0, 2, "a long password"), Ok(true));
+    // Two in the stores and the paper share kept here.
     let two = serde_json::Value::Array(vec![all[0].clone(), all[2].clone()]);
-    assert_eq!(check(wallet, &two, words, 2, "a long password"), Ok(true));
-    // One store and nothing else is short of the threshold.
+    assert_eq!(check(wallet, &two, paper, 2, "a long password"), Ok(true));
+    // One store and nothing else is short of the threshold; one and the paper
+    // share make it.
     let one = serde_json::Value::Array(vec![all[0].clone()]);
-    assert_eq!(check(wallet, &one, "", 2, "a long password"), Ok(false));
+    assert_eq!(check(wallet, &one, 0, 2, "a long password"), Ok(false));
+    assert_eq!(check(wallet, &one, paper, 2, "a long password"), Ok(true));
+    // A closed paper share is refused, not read as none.
+    assert_eq!(kc_paper_close(paper), KC_OK);
+    assert_eq!(check(wallet, &all, paper, 2, "a long password"), Err(KC_ERR_HANDLE));
     assert_eq!(kc_close(wallet), KC_OK);
 }
 
@@ -10310,27 +10786,30 @@ fn a_backup_restores_this_phrase_and_no_other() {
     let wallet = open(LEGAL.as_bytes()).unwrap();
     let other = open(ABANDON.as_bytes()).unwrap();
     let made = backup(wallet, 2, 3, 255, "pw", CHEAP_LABELS).unwrap();
-    assert!(made.as_array().unwrap().iter().all(|s| s.get("w").is_none()), "no paper, no words");
+    assert!(
+        made.as_array().unwrap().iter().all(|s| s.get("w").is_none() && s.get("paper").is_none()),
+        "no paper, no paper share"
+    );
     let all = bodies(&made, 3);
-    assert_eq!(check(wallet, &all, "", 2, "pw"), Ok(true));
-    assert_eq!(check(other, &all, "", 2, "pw"), Ok(false), "another wallet's backup");
-    assert_eq!(check(wallet, &all, "", 2, "wrong"), Ok(false), "nothing opens");
+    assert_eq!(check(wallet, &all, 0, 2, "pw"), Ok(true));
+    assert_eq!(check(other, &all, 0, 2, "pw"), Ok(false), "another wallet's backup");
+    assert_eq!(check(wallet, &all, 0, 2, "wrong"), Ok(false), "nothing opens");
     // A share of another backup of the same phrase does not combine with these.
     let again = bodies(&backup(wallet, 2, 3, 255, "pw", CHEAP_LABELS).unwrap(), 3);
     let mixed = serde_json::Value::Array(vec![all[0].clone(), again[1].clone()]);
-    assert_eq!(check(wallet, &mixed, "", 2, "pw"), Ok(false));
+    assert_eq!(check(wallet, &mixed, 0, 2, "pw"), Ok(false));
     // Every pair, not the first: two of this backup and a third of the other
     // restore as (0, 1) and fail as (0, 2).
     let third = serde_json::Value::Array(vec![all[0].clone(), all[1].clone(), again[2].clone()]);
-    assert_eq!(check(wallet, &third, "", 2, "pw"), Ok(false), "a later pair fails");
+    assert_eq!(check(wallet, &third, 0, 2, "pw"), Ok(false), "a later pair fails");
     // An edited label is not counted, as `ShareBackup._verify` counts it:
     // one unreadable copy is not a failed backup while the others make the
     // threshold; two edited leave one, short of it.
     let mut edited = all.clone();
     edited[2]["n"] = serde_json::json!(5);
-    assert_eq!(check(wallet, &edited, "", 2, "pw"), Ok(true), "the other two still make it");
+    assert_eq!(check(wallet, &edited, 0, 2, "pw"), Ok(true), "the other two still make it");
     edited[1]["at"] = serde_json::json!("2026-11-15T12:00:00.000Z");
-    assert_eq!(check(wallet, &edited, "", 2, "pw"), Ok(false), "one left of three");
+    assert_eq!(check(wallet, &edited, 0, 2, "pw"), Ok(false), "one left of three");
     assert_eq!(kc_close(wallet), KC_OK);
     assert_eq!(kc_close(other), KC_OK);
 }
@@ -10340,9 +10819,9 @@ fn three_of_five_needs_every_triple() {
     let _abi = abi();
     let wallet = open(ABANDON.as_bytes()).unwrap();
     let all = bodies(&backup(wallet, 3, 5, 255, "pw", CHEAP_LABELS).unwrap(), 5);
-    assert_eq!(check(wallet, &all, "", 3, "pw"), Ok(true));
+    assert_eq!(check(wallet, &all, 0, 3, "pw"), Ok(true));
     let two = serde_json::Value::Array(all.as_array().unwrap()[..2].to_vec());
-    assert_eq!(check(wallet, &two, "", 3, "pw"), Ok(false));
+    assert_eq!(check(wallet, &two, 0, 3, "pw"), Ok(false));
     assert_eq!(kc_close(wallet), KC_OK);
 }
 
@@ -10363,9 +10842,9 @@ fn the_backup_refuses_what_share_backup_does_not_offer() {
     }
     let key = open_key(KC_CURVE_SECP256K1, &[7u8; 32]).unwrap();
     assert_eq!(backup(key, 2, 3, 255, "pw", CHEAP_LABELS).err(), Some(KC_ERR_KIND));
-    assert_eq!(check(key, &serde_json::json!([]), "", 2, "pw"), Err(KC_ERR_KIND));
-    assert_eq!(check(wallet, &serde_json::json!({}), "", 2, "pw"), Err(KC_ERR_ARGUMENT));
-    assert_eq!(check(wallet, &serde_json::json!([]), "", 1, "pw"), Err(KC_ERR_ARGUMENT));
+    assert_eq!(check(key, &serde_json::json!([]), 0, 2, "pw"), Err(KC_ERR_KIND));
+    assert_eq!(check(wallet, &serde_json::json!({}), 0, 2, "pw"), Err(KC_ERR_ARGUMENT));
+    assert_eq!(check(wallet, &serde_json::json!([]), 0, 1, "pw"), Err(KC_ERR_ARGUMENT));
     assert_eq!(kc_close(wallet), KC_OK);
     assert_eq!(kc_close(key), KC_OK);
     assert_eq!(backup(wallet, 2, 3, 255, "pw", CHEAP_LABELS).err(), Some(KC_ERR_HANDLE));
@@ -10390,13 +10869,12 @@ fn a_short_buffer_is_told_the_length_and_written_nothing() {
 
 /// [`kc_slip39_restore`]'s answer: the session, or the refusal with how many
 /// were needed and how many read.
-fn restore(bodies: &serde_json::Value, extra: &[&str], min: u8, password: &str) -> Result<u64, (i32, u8, u8)> {
+fn restore(bodies: &serde_json::Value, entry: u64, min: u8, password: &str) -> Result<u64, (i32, u8, u8)> {
     let shares = serde_json::to_vec(bodies).unwrap();
-    let extra = serde_json::to_vec(&extra).unwrap();
     let (mut handle, mut needed, mut read) = (u64::MAX, 0xa5u8, 0xa5u8);
     let code = unsafe {
         kc_slip39_restore(
-            shares.as_ptr(), shares.len(), extra.as_ptr(), extra.len(), min,
+            shares.as_ptr(), shares.len(), entry, min,
             password.as_ptr(), password.len(), &mut handle, &mut needed, &mut read,
         )
     };
@@ -10422,21 +10900,34 @@ fn a_backup_restores_into_a_session_that_is_this_wallet() {
     let other = open(ABANDON.as_bytes()).unwrap();
     let made = backup(wallet, 2, 3, 2, "pw", CHEAP_LABELS).unwrap();
     let all = bodies(&made, 3);
-    let restored = restore(&all, &[], 0, "pw").unwrap();
+    let restored = restore(&all, 0, 0, "pw").unwrap();
     assert_eq!(sessions_match(restored, wallet), Ok(true));
     assert_eq!(sessions_match(restored, other), Ok(false));
-    // Two in the stores is enough; one and the paper words too.
+    // Two in the stores is enough; one and the paper words typed on the
+    // app's keyboard too (8c-2): the entry's words, never text across.
     let one = serde_json::Value::Array(vec![all[1].clone()]);
-    let paper = made[2]["w"].as_str().unwrap();
-    let from_paper = restore(&one, &[paper], 0, "pw").unwrap();
+    let kept = paper_of(&made, 2);
+    let paper = paper_text(kept).unwrap();
+    let typed = entry_new(2);
+    entry_type(typed, &paper).unwrap();
+    let from_paper = restore(&one, typed, 0, "pw").unwrap();
     assert_eq!(sessions_match(from_paper, wallet), Ok(true));
-    // The typed words of a share the store also holds count once.
-    let shouted = made[2]["w"].as_str().unwrap().to_uppercase().replace(' ', "  ");
-    let only = serde_json::Value::Array(vec![]);
-    assert_eq!(restore(&only, &[paper, &shouted], 0, "pw").err().map(|e| (e.0, e.2)), Some((KC_ERR_SHARE, 1)));
+    assert_eq!(entry_words(typed).join(" "), paper, "the entry left as it was");
+    // Nothing typed is no share typed: one stored share is too few.
+    let empty = entry_new(2);
+    assert_eq!(restore(&one, empty, 0, "pw").err(), Some((KC_ERR_SHARE, 2, 1)));
+    // A typed share the stores also hold counts once, however it was pasted.
+    let shouted = entry_new(2);
+    assert_eq!(entry_paste(shouted, paper.to_uppercase().replace(' ', "  ").as_bytes()), KC_OK);
+    let same = serde_json::Value::Array(vec![all[2].clone()]);
+    assert_eq!(restore(&same, shouted, 0, "pw").err(), Some((KC_ERR_SHARE, 2, 1)));
     for h in [wallet, other, restored, from_paper] {
         assert_eq!(kc_close(h), KC_OK);
     }
+    for e in [typed, empty, shouted] {
+        assert_eq!(kc_entry_close(e), KC_OK);
+    }
+    assert_eq!(kc_paper_close(kept), KC_OK);
 }
 
 #[test]
@@ -10445,16 +10936,16 @@ fn a_restore_that_cannot_says_why() {
     let wallet = open(LEGAL.as_bytes()).unwrap();
     let all = bodies(&backup(wallet, 2, 3, 255, "pw", CHEAP_LABELS).unwrap(), 3);
     // Nothing opens: the password.
-    assert_eq!(restore(&all, &[], 0, "wrong").err(), Some((KC_ERR_SHARE_PASSWORD, 2, 0)));
+    assert_eq!(restore(&all, 0, 0, "wrong").err(), Some((KC_ERR_SHARE_PASSWORD, 2, 0)));
     // One opens and another was edited: the edit, with one read.
     let mut edited = serde_json::Value::Array(vec![all[0].clone(), all[1].clone()]);
     edited[1]["n"] = serde_json::json!(5);
-    assert_eq!(restore(&edited, &[], 0, "pw").err(), Some((KC_ERR_SHARE_ALTERED, 2, 1)));
+    assert_eq!(restore(&edited, 0, 0, "pw").err(), Some((KC_ERR_SHARE_ALTERED, 2, 1)));
     // One alone, nothing wrong with it: too few.
     let one = serde_json::Value::Array(vec![all[0].clone()]);
-    assert_eq!(restore(&one, &[], 0, "pw").err(), Some((KC_ERR_SHARE, 2, 1)));
+    assert_eq!(restore(&one, 0, 0, "pw").err(), Some((KC_ERR_SHARE, 2, 1)));
     // A paper note's threshold raises what is needed.
-    assert_eq!(restore(&all, &[], 3, "pw").err(), Some((KC_ERR_SHARE, 3, 3)));
+    assert_eq!(restore(&all, 0, 3, "pw").err(), Some((KC_ERR_SHARE, 3, 3)));
     assert_eq!(kc_close(wallet), KC_OK);
 }
 
@@ -10467,11 +10958,11 @@ fn every_set_is_tried_until_one_restores() {
     // Another backup's share first: (it, good 1) and (it, good 2) fail, (good
     // 1, good 2) restores.
     let mixed = serde_json::Value::Array(vec![stranger[0].clone(), good[1].clone(), good[2].clone()]);
-    let restored = restore(&mixed, &[], 0, "pw").unwrap();
+    let restored = restore(&mixed, 0, 0, "pw").unwrap();
     assert_eq!(sessions_match(restored, wallet), Ok(true));
     // Two shares of two backups: nothing restores.
     let two = serde_json::Value::Array(vec![stranger[0].clone(), good[1].clone()]);
-    assert_eq!(restore(&two, &[], 0, "pw").err(), Some((KC_ERR_SHARE, 2, 2)));
+    assert_eq!(restore(&two, 0, 0, "pw").err(), Some((KC_ERR_SHARE, 2, 2)));
     assert_eq!(kc_close(restored), KC_OK);
     assert_eq!(kc_close(wallet), KC_OK);
 }
@@ -10487,7 +10978,9 @@ fn a_share_sealed_before_argon2id_still_restores() {
     // HMAC-SHA256 at 600,000 rounds, the words alone under AES-256-GCM.
     let wallet = open(LEGAL.as_bytes()).unwrap();
     let made = backup(wallet, 2, 3, 0, "pw", CHEAP_LABELS).unwrap();
-    let words = made[0]["w"].as_str().unwrap();
+    let kept = paper_of(&made, 0);
+    let words = paper_text(kept).unwrap();
+    assert_eq!(kc_paper_close(kept), KC_OK);
     let salt = [7u8; 32];
     let mut key = [0u8; 32];
     slip39::pbkdf2_hmac_sha256(b"pw", &salt, 600_000, &mut key).unwrap();
@@ -10505,7 +10998,7 @@ fn a_share_sealed_before_argon2id_still_restores() {
         "at": "2026-10-01T00:00:00.000Z",
     });
     let newer = bodies(&made, 3)[1].clone();
-    let restored = restore(&serde_json::json!([old, newer]), &[], 0, "pw").unwrap();
+    let restored = restore(&serde_json::json!([old, newer]), 0, 0, "pw").unwrap();
     assert_eq!(sessions_match(restored, wallet), Ok(true));
     assert_eq!(kc_close(restored), KC_OK);
     assert_eq!(kc_close(wallet), KC_OK);
@@ -10518,11 +11011,15 @@ fn the_restore_and_the_comparison_refuse_what_they_should() {
     let wallet = open(LEGAL.as_bytes()).unwrap();
     assert_eq!(sessions_match(wallet, key), Err(KC_ERR_KIND));
     assert_eq!(sessions_match(key, wallet), Err(KC_ERR_KIND));
-    assert_eq!(restore(&serde_json::json!({}), &[], 0, "pw").err().map(|e| e.0), Some(KC_ERR_ARGUMENT));
-    let extra = br#"[1]"#;
-    let (mut h, mut n, mut r) = (0u64, 0u8, 0u8);
-    let code = unsafe { kc_slip39_restore(b"[]".as_ptr(), 2, extra.as_ptr(), extra.len(), 0, b"p".as_ptr(), 1, &mut h, &mut n, &mut r) };
-    assert_eq!(code, KC_ERR_ARGUMENT);
+    assert_eq!(restore(&serde_json::json!({}), 0, 0, "pw").err().map(|e| e.0), Some(KC_ERR_ARGUMENT));
+    // A phrase's entry is no share's; a closed or unknown one, nothing.
+    let none = serde_json::json!([]);
+    let phrase = entry_new(1);
+    entry_type(phrase, LEGAL).unwrap();
+    assert_eq!(restore(&none, phrase, 0, "pw").err().map(|e| e.0), Some(KC_ERR_KIND));
+    assert_eq!(kc_entry_close(phrase), KC_OK);
+    assert_eq!(restore(&none, phrase, 0, "pw").err().map(|e| e.0), Some(KC_ERR_HANDLE));
+    assert_eq!(restore(&none, wallet, 0, "pw").err().map(|e| e.0), Some(KC_ERR_HANDLE), "a session's number");
     assert_eq!(kc_close(key), KC_OK);
     assert_eq!(kc_close(wallet), KC_OK);
 }
@@ -10553,7 +11050,7 @@ fn a_restored_wallet_is_sealed_as_the_vault_stores_it() {
     use aes_gcm::{Aes256Gcm, KeyInit};
     let wallet = open(LEGAL.as_bytes()).unwrap();
     let made = backup(wallet, 2, 3, 255, "pw", CHEAP_LABELS).unwrap();
-    let restored = restore(&bodies(&made, 3), &[], 0, "pw").unwrap();
+    let restored = restore(&bodies(&made, 3), 0, 0, "pw").unwrap();
     let key = [0x42u8; 32];
     let record = seal_phrase(restored, &key, 256).unwrap();
     // The layout `CryptoUtils.decryptBytes` reads, and the stored form inside:
@@ -11019,7 +11516,7 @@ fn what_the_zcash_module_never_writes_is_refused() {
         ("a key paid by its own script", pay(&zcash_tx(), &one_in(), &[(5_000, [&[0x21][..], &[2; 33], &[0xac]].concat(), 0)], 5_000)),
         ("an output of nothing", pay(&zcash_tx(), &one_in(), &[(5_000, to.clone(), 0), (0, to.clone(), 0)], 5_000)),
         ("a TEX of a script hash", pay(&zcash_tx(), &one_in(), &[(5_000, p2sh(&[3; 20]), 1)], 5_000)),
-        ("a spelling of its own", pay(&zcash_tx(), &one_in(), &[(5_000, to.clone(), 2)], 5_000)),
+        ("a spelling of its own", pay(&zcash_tx(), &one_in(), &[(5_000, to.clone(), 3)], 5_000)),
         ("an outpoint twice", pay(&zcash_tx(), &[zcash_in(0x11, 1, 10_000), zcash_in(0x11, 1, 10_000)], &[(15_000, to.clone(), 0)], 5_000)),
         ("a fee a zatoshi more", pay(&zcash_tx(), &one_in(), &[(5_000, to.clone(), 0)], 5_001)),
         ("a fee a zatoshi less", pay(&zcash_tx(), &one_in(), &[(5_000, to.clone(), 0)], 4_999)),
@@ -11059,6 +11556,105 @@ fn what_the_zcash_module_never_writes_is_refused() {
         let key = open_key(curve, &secret).unwrap();
         assert_eq!(read_zcash(key, &zcash_request("m", &zcash_tx(), &one_in(), &[(5_000, to.clone(), 0)], 5_000)), Err(KC_ERR_KIND), "curve {curve}");
         assert_eq!(kc_close(key), KC_OK);
+    }
+    assert_eq!(kc_close(wallet), KC_OK);
+}
+
+/// `OP_RETURN` and [data] in its shortest push, as the module writes a memo.
+fn op_return(data: &[u8]) -> Vec<u8> {
+    let push: Vec<u8> = if data.len() < 0x4c { vec![data.len() as u8] } else { vec![0x4c, data.len() as u8] };
+    [&[0x6a][..], &push, data].concat()
+}
+
+#[test]
+fn a_zcash_deposit_is_read_with_its_memo_and_signed_as_read() {
+    // THORChain's shape (`getOutput`, `getMemo`): the vault first, our fee,
+    // the memo, the change back to the sender.
+    let _abi = abi();
+    let wallet = open(ABANDON.as_bytes()).unwrap();
+    let own = zcash_own_script();
+    let vault = base58_payload(ZIP320_PAIR.0)[2..].to_vec();
+    let memo = "=:e:0x86d526d6624AbC0178cF7296cD538Ecc080A95F1:1/1/0";
+    let request = zcash_request(
+        ZCASH_0,
+        &zcash_tx(),
+        &[zcash_in(0x11, 1, 3_000_000)],
+        &[(2_000_000, p2pkh(&vault), 1), (15_000, p2pkh(&[0x22; 20]), 0), (0, op_return(memo.as_bytes()), 2), (955_000, own, 0)],
+        30_000,
+    );
+    let reading = read_zcash(wallet, &request).unwrap();
+    assert_eq!(reading["memo"], memo, "the instruction, as text");
+    let outputs = reading["outputs"].as_array().unwrap();
+    assert_eq!(outputs.len(), 3, "the memo is no recipient");
+    assert_eq!(outputs[0]["address"], ZIP320_PAIR.1);
+    assert_eq!(outputs[2]["change"].as_bool(), Some(true));
+    assert_eq!((reading["sent"].as_str(), reading["fee"].as_str()), (Some("2015000"), Some("30000")));
+    // The memo is in the transaction the id and the digests commit to.
+    let parsed = crate::zcash::Request::read(&request).unwrap();
+    let mut id = crate::zcash::txid(&parsed);
+    id.reverse();
+    assert_eq!(reading["txid"], to_hex(&id));
+    let other = "=:e:0x86d526d6624AbC0178cF7296cD538Ecc080A95F1:2/1/0";
+    let moved = zcash_request(
+        ZCASH_0,
+        &zcash_tx(),
+        &[zcash_in(0x11, 1, 3_000_000)],
+        &[(2_000_000, p2pkh(&vault), 1), (15_000, p2pkh(&[0x22; 20]), 0), (0, op_return(other.as_bytes()), 2), (955_000, zcash_own_script(), 0)],
+        30_000,
+    );
+    let moved = read_zcash(wallet, &moved).unwrap();
+    assert_ne!(moved["txid"], reading["txid"]);
+    assert_ne!(moved["sighashes"][0], reading["sighashes"][0]);
+    let signed = zcash_sign(wallet, &request).unwrap();
+    assert_eq!(to_hex(&signed[0].0), reading["sighashes"][0].as_str().unwrap());
+    // A plain send carries no `memo` at all.
+    let plain = zcash_request(ZCASH_0, &zcash_tx(), &[zcash_in(0x11, 1, 10_000)], &[(5_000, p2pkh(&[0x22; 20]), 0)], 5_000);
+    assert!(read_zcash(wallet, &plain).unwrap().get("memo").is_none());
+    // Both pushes at their edges: 75 bytes direct, 76 and 80 by OP_PUSHDATA1.
+    for length in [1, 75, 76, 80] {
+        let text = vec![b'a'; length];
+        let edge = zcash_request(
+            ZCASH_0,
+            &zcash_tx(),
+            &[zcash_in(0x11, 1, 10_000)],
+            &[(0, op_return(&text), 2), (5_000, p2pkh(&[0x22; 20]), 0)],
+            5_000,
+        );
+        assert_eq!(read_zcash(wallet, &edge).unwrap()["memo"].as_str().map(str::len), Some(length), "{length} bytes");
+    }
+    assert_eq!(kc_close(wallet), KC_OK);
+}
+
+#[test]
+fn a_zcash_memo_the_module_never_writes_is_refused() {
+    let _abi = abi();
+    let wallet = open(ABANDON.as_bytes()).unwrap();
+    let to = p2pkh(&[0x22; 20]);
+    let memo = op_return(b"=:BTC.BTC:bc1qexample");
+    let pay = |outputs: &[(u64, Vec<u8>, u8)], fee: u64| {
+        zcash_request(ZCASH_0, &zcash_tx(), &[zcash_in(0x11, 1, 10_000)], outputs, fee)
+    };
+    assert!(read_zcash(wallet, &pay(&[(5_000, to.clone(), 0), (0, memo.clone(), 2)], 5_000)).is_ok());
+    for (why, request) in [
+        ("a memo with an amount", pay(&[(4_000, to.clone(), 0), (1_000, memo.clone(), 2)], 5_000)),
+        ("two memos", pay(&[(5_000, to.clone(), 0), (0, memo.clone(), 2), (0, memo.clone(), 2)], 5_000)),
+        ("a memo alone", pay(&[(0, memo.clone(), 2)], 10_000)),
+        ("a memo spelt as a recipient", pay(&[(5_000, to.clone(), 0), (0, memo.clone(), 0)], 5_000)),
+        ("a memo spelt as a TEX", pay(&[(5_000, to.clone(), 0), (0, memo.clone(), 1)], 5_000)),
+        ("a recipient spelt as a memo", pay(&[(5_000, to.clone(), 2)], 5_000)),
+        ("a spelling of its own", pay(&[(5_000, to.clone(), 0), (0, memo.clone(), 3)], 5_000)),
+        ("a line feed", pay(&[(5_000, to.clone(), 0), (0, op_return(b"=:a\n"), 2)], 5_000)),
+        ("a byte above ASCII", pay(&[(5_000, to.clone(), 0), (0, op_return("=:é".as_bytes()), 2)], 5_000)),
+        ("81 bytes", pay(&[(5_000, to.clone(), 0), (0, op_return(&[b'a'; 81]), 2)], 5_000)),
+        ("an empty push", pay(&[(5_000, to.clone(), 0), (0, vec![0x6a, 0x00], 2)], 5_000)),
+        ("no push", pay(&[(5_000, to.clone(), 0), (0, vec![0x6a], 2)], 5_000)),
+        ("OP_PUSHDATA1 for ten bytes", pay(&[(5_000, to.clone(), 0), (0, [&[0x6a, 0x4c, 10][..], &[b'a'; 10]].concat(), 2)], 5_000)),
+        ("a push longer than its bytes", pay(&[(5_000, to.clone(), 0), (0, vec![0x6a, 0x05, b'a', b'b'], 2)], 5_000)),
+        ("a byte after the push", pay(&[(5_000, to.clone(), 0), (0, [&op_return(b"=:a")[..], &[0x51]].concat(), 2)], 5_000)),
+        ("two pushes", pay(&[(5_000, to.clone(), 0), (0, [&op_return(b"=:a")[..], &[0x01, b'b']].concat(), 2)], 5_000)),
+    ] {
+        assert_eq!(read_zcash(wallet, &request), Err(KC_ERR_TRANSACTION), "{why}");
+        assert_eq!(zcash_sign(wallet, &request).map(|_| ()), Err(KC_ERR_TRANSACTION), "{why}, signed");
     }
     assert_eq!(kc_close(wallet), KC_OK);
 }
@@ -11174,4 +11770,1792 @@ fn a_zcash_reading_is_written_only_into_a_buffer_that_holds_it() {
     }
     assert_eq!(zcash_sign(wallet, &request).map(|r| r.len()), Ok(1), "the reading still kept");
     assert_eq!(kc_close(wallet), KC_OK);
+}
+
+// ---------------------------------------------------------------------------
+// A phrase made in the core (ABI 45, the owner, 30 November 2026): the
+// entropy from the operating system, the words never handed out.
+
+fn generate(words: u32) -> Result<u64, i32> {
+    let mut handle = u64::MAX;
+    let code = unsafe { kc_generate_phrase(words, &mut handle) };
+    if code == KC_OK {
+        Ok(handle)
+    } else {
+        assert_eq!(handle, 0, "a refused generation left a handle");
+        Err(code)
+    }
+}
+
+/// The next random bytes this thread's [`keys::fill_random`] gives: [bytes],
+/// which must be the length asked for.
+fn next_random(bytes: Vec<u8>) {
+    keys::tests::NEXT_RANDOM.with(|next| {
+        *next.borrow_mut() = Some(Box::new(move |out: &mut [u8]| {
+            assert_eq!(out.len(), bytes.len(), "asked for another length of entropy");
+            out.copy_from_slice(&bytes);
+            Ok(())
+        }))
+    });
+}
+
+const LEGAL_24: &str = "legal winner thank year wave sausage worth useful legal winner \
+    thank year wave sausage worth useful legal winner thank year wave sausage worth title";
+
+#[test]
+fn a_made_phrase_is_the_wallet_its_entropy_spells() {
+    let _abi = abi();
+    let key = [0x42u8; 32];
+    for (words, entropy, phrase) in [
+        (12, vec![0u8; 16], ABANDON),
+        (12, vec![0x7fu8; 16], LEGAL),
+        (24, vec![0u8; 32], ABANDON_24),
+        (24, vec![0x7fu8; 32], LEGAL_24),
+    ] {
+        next_random(entropy);
+        let made = generate(words).unwrap();
+        let opened = open(phrase.as_bytes()).unwrap();
+        for format in [KC_PUBLIC_KEY_COMPRESSED, KC_PUBLIC_KEY_UNCOMPRESSED] {
+            assert_eq!(public_key(made, EVM_0, format), public_key(opened, EVM_0, format), "{phrase}");
+        }
+        assert_eq!(ed_public_key(made, SOLANA_0), ed_public_key(opened, SOLANA_0), "{phrase}");
+        assert_eq!(cd_public_key(made, CARDANO_0), cd_public_key(opened, CARDANO_0), "{phrase}");
+        // The entropy is kept, as every phrase's session keeps it (Icarus, O29).
+        assert_eq!(icarus_public_key(made, CARDANO_0), icarus_public_key(opened, CARDANO_0), "{phrase}");
+        assert_eq!(matches(made, phrase.as_bytes()), Ok(true), "{phrase}");
+        // Saved as the vault stores a phrase, and read back as one.
+        let record = seal_phrase(made, &key, 256).unwrap();
+        assert_eq!(&seal::open(&record, &key).unwrap()[..], phrase.as_bytes());
+        let reopened = open_sealed(&record, &key).unwrap();
+        assert_eq!(public_key(reopened, EVM_0, KC_PUBLIC_KEY_COMPRESSED),
+            public_key(opened, EVM_0, KC_PUBLIC_KEY_COMPRESSED));
+        for handle in [made, opened, reopened] {
+            assert_eq!(kc_close(handle), KC_OK);
+        }
+    }
+}
+
+#[test]
+fn a_phrase_is_made_only_of_twelve_or_twenty_four_words() {
+    let _abi = abi();
+    let before = sessions().len();
+    for words in [0, 1, 3, 11, 13, 15, 18, 21, 23, 25, 48, u32::MAX] {
+        assert_eq!(generate(words), Err(KC_ERR_ARGUMENT), "{words} words");
+    }
+    assert_eq!(unsafe { kc_generate_phrase(12, core::ptr::null_mut()) }, KC_ERR_ARGUMENT);
+    assert_eq!(sessions().len(), before, "a refusal opened a session");
+    // A source that gives nothing is refused, and nothing is opened.
+    keys::tests::NEXT_RANDOM.with(|next| {
+        *next.borrow_mut() = Some(Box::new(|_: &mut [u8]| Err(Refusal::Internal)))
+    });
+    assert_eq!(generate(12), Err(KC_ERR_INTERNAL));
+    assert_eq!(sessions().len(), before, "a failed source opened a session");
+}
+
+#[test]
+fn made_phrases_are_new_every_time_and_their_bits_even() {
+    let _abi = abi();
+    let key = [0x24u8; 32];
+    let mut keys_seen = std::collections::BTreeSet::new();
+    let (mut ones, mut bits) = (0u32, 0u32);
+    for words in [12u32, 24] {
+        for _ in 0..200 {
+            let made = generate(words).unwrap();
+            assert!(keys_seen.insert(public_key(made, EVM_0, KC_PUBLIC_KEY_COMPRESSED).unwrap()),
+                "the same wallet made twice");
+            // The words, read back from the record the vault would keep.
+            let record = seal_phrase(made, &key, 256).unwrap();
+            let text = seal::open(&record, &key).unwrap();
+            let text = core::str::from_utf8(&text).unwrap();
+            assert_eq!(text.split(' ').count(), words as usize);
+            let (_, entropy) = keys::phrase_secrets(text.as_bytes()).unwrap();
+            assert_eq!(entropy.as_bytes().len(), if words == 12 { 16 } else { 32 });
+            ones += entropy.as_bytes().iter().map(|b| b.count_ones()).sum::<u32>();
+            bits += 8 * entropy.as_bytes().len() as u32;
+            assert_eq!(kc_close(made), KC_OK);
+        }
+    }
+    // 76,800 bits: a half within 0.02 is about seven standard deviations.
+    let share = f64::from(ones) / f64::from(bits);
+    assert!((0.48..0.52).contains(&share), "{ones} ones in {bits} bits");
+}
+
+#[test]
+fn a_made_phrase_leaves_no_entropy_or_seed_on_the_stack() {
+    let _abi = abi();
+    let entropy = sequence(0x5eed, 16);
+    let phrase = keys::phrase_text(&entropy).unwrap();
+    let seed = keys::seed_from_phrase(&phrase, "").unwrap();
+    let secrets = vec![seed.to_vec(), entropy.clone()];
+    scrub::stack();
+    next_random(entropy);
+    let made = below(|| generate(12).unwrap());
+    assert_eq!(found_below(&secrets), None, "after kc_generate_phrase");
+    assert_eq!(matches(made, &phrase), Ok(true));
+    assert_eq!(kc_close(made), KC_OK);
+}
+
+// ---------------------------------------------------------------------------
+// The phrase's words drawn in the core, and its quiz (ABI 46, step 2 of the
+// owner's plan of 30 November 2026).
+
+const CW: u16 = 3;
+const CH: u16 = 2;
+
+/// A sheet whose letter `k` is coverage `10 + k` in every pixel, so a drawn
+/// pixel names the letter it came from.
+fn test_sheet() -> Vec<u8> {
+    let cell = usize::from(CW) * usize::from(CH);
+    (0..26u8).flat_map(|k| std::iter::repeat_n(10 + k, cell)).collect()
+}
+
+fn draw_word(handle: u64, index: u8, sheet: &[u8], rgba: u32) -> Result<Vec<u8>, i32> {
+    let mut out = vec![0xa5u8; 8 * usize::from(CW) * usize::from(CH) * 4];
+    let code = unsafe {
+        kc_phrase_draw_word(handle, index, sheet.as_ptr(), sheet.len(), CW, CH, rgba, out.as_mut_ptr(), out.len())
+    };
+    if code == KC_OK { Ok(out) } else { Err(code) }
+}
+
+/// The letters a picture drawn from [`test_sheet`] shows, read back off its
+/// top-left pixel of each cell.
+fn letters_of(picture: &[u8]) -> String {
+    (0..8)
+        .filter_map(|cell| {
+            let alpha = picture[(cell * usize::from(CW)) * 4 + 3];
+            (alpha != 0).then(|| char::from(b'a' + (alpha - 10)))
+        })
+        .collect()
+}
+
+fn word_text(handle: u64, index: u8) -> Result<String, (i32, usize)> {
+    let mut out = [0u8; 16];
+    let mut len = usize::MAX;
+    let code = unsafe { kc_phrase_word_text(handle, index, out.as_mut_ptr(), out.len(), &mut len) };
+    if code == KC_OK { Ok(String::from_utf8(out[..len].to_vec()).unwrap()) } else { Err((code, len)) }
+}
+
+#[test]
+fn every_word_of_a_phrase_is_drawn_from_the_sheet_and_named_only_to_a_screen_reader() {
+    let _abi = abi();
+    let sheet = test_sheet();
+    for (phrase, words) in [(ABANDON, 12u8), (ABANDON_24, 24), (LEGAL, 12), (LEGAL_24, 24)] {
+        let handle = open(phrase.as_bytes()).unwrap();
+        let mut count = 0u8;
+        assert_eq!(unsafe { kc_phrase_word_count(handle, &mut count) }, KC_OK);
+        assert_eq!(count, words);
+        for (i, expected) in phrase.split_whitespace().enumerate() {
+            // Opaque white: every glyph pixel is the colour, its alpha the coverage.
+            let picture = draw_word(handle, i as u8, &sheet, 0xffff_ffff).unwrap();
+            assert_eq!(letters_of(&picture), expected, "{phrase} word {i}");
+            for pixel in picture.chunks(4) {
+                assert!(pixel == [0, 0, 0, 0] || pixel[..3] == [255, 255, 255], "{pixel:?}");
+            }
+            assert_eq!(word_text(handle, i as u8).unwrap(), expected);
+        }
+        assert_eq!(draw_word(handle, words, &sheet, 0xffff_ffff), Err(KC_ERR_ARGUMENT), "past the phrase");
+        assert_eq!(word_text(handle, words).map_err(|e| e.0), Err(KC_ERR_ARGUMENT));
+        assert_eq!(kc_close(handle), KC_OK);
+        assert_eq!(draw_word(handle, 0, &sheet, 0xffff_ffff), Err(KC_ERR_HANDLE), "closed");
+    }
+}
+
+#[test]
+fn a_drawing_takes_its_colour_and_scales_alpha_by_coverage() {
+    let _abi = abi();
+    let handle = open(ABANDON.as_bytes()).unwrap();
+    let cell = usize::from(CW) * usize::from(CH);
+    let sheet: Vec<u8> = (0..26).flat_map(|_| std::iter::repeat_n(128u8, cell)).collect();
+    let picture = draw_word(handle, 11, &sheet, 0x1020_3080).unwrap(); // "about", alpha 0x80
+    let row = 8 * usize::from(CW);
+    for y in 0..usize::from(CH) {
+        for x in 0..row {
+            let px = &picture[(y * row + x) * 4..(y * row + x) * 4 + 4];
+            if x / usize::from(CW) < 5 {
+                assert_eq!(px, [0x10, 0x20, 0x30, (128u16 * 0x80 / 255) as u8]);
+            } else {
+                assert_eq!(px, [0, 0, 0, 0], "past the word's five letters");
+            }
+        }
+    }
+    assert_eq!(kc_close(handle), KC_OK);
+}
+
+#[test]
+fn a_bad_sheet_or_buffer_is_refused_and_a_key_session_has_no_words() {
+    let _abi = abi();
+    let handle = open(ABANDON.as_bytes()).unwrap();
+    let sheet = test_sheet();
+    let mut out = vec![0u8; 8 * 3 * 2 * 4];
+    let call = |sheet: &[u8], w: u16, h: u16, out: &mut [u8]| unsafe {
+        kc_phrase_draw_word(handle, 0, sheet.as_ptr(), sheet.len(), w, h, 0xffff_ffff, out.as_mut_ptr(), out.len())
+    };
+    assert_eq!(call(&sheet[1..], CW, CH, &mut out), KC_ERR_ARGUMENT, "a short sheet");
+    assert_eq!(call(&sheet, CW, CH, &mut out[1..]), KC_ERR_ARGUMENT, "a short buffer");
+    assert_eq!(call(&sheet, 0, CH, &mut out), KC_ERR_ARGUMENT, "a zero cell");
+    let big = vec![0u8; 26 * 257];
+    assert_eq!(call(&big, 257, 1, &mut vec![0u8; 8 * 257 * 4]), KC_ERR_ARGUMENT, "a cell past 256");
+    assert_eq!(unsafe { kc_phrase_draw_word(handle, 0, core::ptr::null(), 0, CW, CH, 0, out.as_mut_ptr(), out.len()) }, KC_ERR_ARGUMENT);
+    let key = open_key(KC_CURVE_SECP256K1, &[7u8; 32]).unwrap();
+    assert_eq!(draw_word(key, 0, &sheet, 0xffff_ffff), Err(KC_ERR_KIND));
+    let mut count = 9u8;
+    assert_eq!(unsafe { kc_phrase_word_count(key, &mut count) }, KC_ERR_KIND);
+    assert_eq!(count, 0);
+    let mut small = [0u8; 3];
+    let mut len = 0usize;
+    assert_eq!(unsafe { kc_phrase_word_text(handle, 0, small.as_mut_ptr(), small.len(), &mut len) }, KC_ERR_BUFFER);
+    assert_eq!(len, "abandon".len(), "the length it needs is written");
+    for h in [handle, key] {
+        assert_eq!(kc_close(h), KC_OK);
+    }
+}
+
+fn quiz_new(handle: u64) -> u64 {
+    let mut quiz = 0u64;
+    assert_eq!(unsafe { kc_quiz_new(handle, &mut quiz) }, KC_OK);
+    assert_ne!(quiz, 0);
+    quiz
+}
+
+fn quiz_check(quiz: u64, picks: &[u8]) -> Result<bool, i32> {
+    let mut ok = 7u8;
+    let code = unsafe { kc_quiz_check(quiz, picks.as_ptr(), picks.len(), &mut ok) };
+    if code == KC_OK { Ok(ok == 1) } else { Err(code) }
+}
+
+#[test]
+fn a_quiz_asks_three_positions_among_decoys_not_in_the_phrase_and_checks_without_telling() {
+    let _abi = abi();
+    let sheet = test_sheet();
+    let handle = open(LEGAL.as_bytes()).unwrap();
+    let words: Vec<&str> = LEGAL.split_whitespace().collect();
+    let mut answer_slots = [0u32; 4];
+    for _ in 0..300 {
+        let quiz = quiz_new(handle);
+        let mut picks = [0u8; 3];
+        let mut decoys = std::collections::BTreeSet::new();
+        let mut positions = Vec::new();
+        for q in 0..3u8 {
+            let mut position = 99u8;
+            assert_eq!(unsafe { kc_quiz_position(quiz, q, &mut position) }, KC_OK);
+            assert!(usize::from(position) < words.len());
+            positions.push(position);
+            let options: Vec<String> = (0..4u8)
+                .map(|o| {
+                    let mut out = vec![0u8; 8 * 3 * 2 * 4];
+                    assert_eq!(unsafe {
+                        kc_quiz_draw_option(quiz, q, o, sheet.as_ptr(), sheet.len(), CW, CH, 0xffff_ffff, out.as_mut_ptr(), out.len())
+                    }, KC_OK);
+                    letters_of(&out)
+                })
+                .collect();
+            let right: Vec<usize> = (0..4).filter(|&o| options[o] == words[usize::from(position)]).collect();
+            assert_eq!(right.len(), 1, "the word there is among the options once: {options:?}");
+            picks[usize::from(q)] = right[0] as u8;
+            answer_slots[right[0]] += 1;
+            for (o, option) in options.iter().enumerate() {
+                if o != right[0] {
+                    assert!(!words.contains(&option.as_str()), "a decoy from the phrase: {option}");
+                    assert!(decoys.insert(option.clone()), "a decoy twice in one quiz: {option}");
+                }
+            }
+        }
+        assert!(positions.windows(2).all(|w| w[0] < w[1]), "three distinct positions, in order");
+        assert_eq!(quiz_check(quiz, &picks), Ok(true));
+        for q in 0..3 {
+            let mut wrong = picks;
+            wrong[q] = (wrong[q] + 1) % 4;
+            assert_eq!(quiz_check(quiz, &wrong), Ok(false));
+        }
+        assert_eq!(quiz_check(quiz, &picks[..2]), Err(KC_ERR_ARGUMENT));
+        assert_eq!(kc_quiz_close(quiz), KC_OK);
+        assert_eq!(quiz_check(quiz, &picks), Err(KC_ERR_HANDLE), "closed");
+        assert_eq!(kc_quiz_close(quiz), KC_ERR_HANDLE);
+    }
+    // 900 answers over four slots: each near 225, none starved by the shuffle.
+    assert!(answer_slots.iter().all(|&n| n > 150), "{answer_slots:?}");
+    assert_eq!(kc_close(handle), KC_OK);
+}
+
+#[test]
+fn a_lock_closes_every_quiz_and_a_quiz_outlives_its_session_until_then() {
+    let _abi = abi();
+    let handle = open(ABANDON.as_bytes()).unwrap();
+    let quiz = quiz_new(handle);
+    assert_eq!(kc_close(handle), KC_OK);
+    let mut position = 0u8;
+    assert_eq!(unsafe { kc_quiz_position(quiz, 0, &mut position) }, KC_OK, "the session closed, the quiz kept");
+    assert_eq!(unsafe { kc_quiz_position(quiz, 3, &mut position) }, KC_ERR_ARGUMENT, "no fourth question");
+    kc_close_all();
+    assert_eq!(unsafe { kc_quiz_position(quiz, 0, &mut position) }, KC_ERR_HANDLE, "gone at the lock");
+    let key = open_key(KC_CURVE_SECP256K1, &[7u8; 32]).unwrap();
+    let mut q = 5u64;
+    assert_eq!(unsafe { kc_quiz_new(key, &mut q) }, KC_ERR_KIND);
+    assert_eq!(q, 0);
+    assert_eq!(kc_close(key), KC_OK);
+}
+
+#[test]
+fn drawing_and_quizzing_leave_no_entropy_or_seed_on_the_stack() {
+    let _abi = abi();
+    let entropy = sequence(0xd2a3, 16);
+    let phrase = keys::phrase_text(&entropy).unwrap();
+    let seed = keys::seed_from_phrase(&phrase, "").unwrap();
+    let secrets = vec![seed.to_vec(), entropy];
+    let handle = open(&phrase).unwrap();
+    let sheet = test_sheet();
+    scrub::stack();
+    below(|| draw_word(handle, 3, &sheet, 0xffff_ffff).unwrap());
+    assert_eq!(found_below(&secrets), None, "after kc_phrase_draw_word");
+    let quiz = below(|| quiz_new(handle));
+    assert_eq!(found_below(&secrets), None, "after kc_quiz_new");
+    assert_eq!(kc_quiz_close(quiz), KC_OK);
+    assert_eq!(kc_close(handle), KC_OK);
+}
+
+// ---------------------------------------------------------------------------
+// A split backup's paper share, kept and drawn in the core (ABI 47, step 2b).
+
+fn paper_draw(paper: u64, index: u8, sheet: &[u8]) -> Result<Vec<u8>, i32> {
+    let mut out = vec![0xa5u8; 8 * usize::from(CW) * usize::from(CH) * 4];
+    let code = unsafe {
+        kc_paper_draw_word(paper, index, sheet.as_ptr(), sheet.len(), CW, CH, 0xffff_ffff, out.as_mut_ptr(), out.len())
+    };
+    if code == KC_OK { Ok(out) } else { Err(code) }
+}
+
+fn paper_compare(paper: u64, text: &[u8], within: u8) -> Result<bool, i32> {
+    let mut found = 7u8;
+    let ptr = if text.is_empty() { core::ptr::null() } else { text.as_ptr() };
+    let code = unsafe { kc_paper_compare(paper, ptr, text.len(), within, &mut found) };
+    if code == KC_OK {
+        assert!(found <= 1, "an answer of {found}");
+        Ok(found == 1)
+    } else {
+        assert_eq!(found, 0, "a refusal left an answer");
+        Err(code)
+    }
+}
+
+#[test]
+fn every_slip39_word_fits_one_drawing() {
+    for word in slip39_wordlist::WORDS {
+        assert!((4..=words::CELLS).contains(&word.len()), "{word}");
+        assert!(word.bytes().all(|b| b.is_ascii_lowercase()), "{word}");
+    }
+}
+
+#[test]
+fn a_paper_share_is_drawn_word_by_word_and_spelled_only_for_a_screen_reader() {
+    let _abi = abi();
+    let sheet = test_sheet();
+    for (phrase, count) in [(LEGAL, 20u8), (LEGAL_24, 33)] {
+        let wallet = open(phrase.as_bytes()).unwrap();
+        let made = backup(wallet, 2, 3, 2, "pw", CHEAP_LABELS).unwrap();
+        let paper = paper_of(&made, 2);
+        let words = paper_text(paper).unwrap();
+        let share = slip39::decode_share(&words).expect("the words are the share");
+        assert_eq!(share.member_index, 2);
+        let mut n = 0u8;
+        assert_eq!(unsafe { kc_paper_word_count(paper, &mut n) }, KC_OK);
+        assert_eq!(n, count);
+        for (i, word) in words.split(' ').enumerate() {
+            let picture = paper_draw(paper, i as u8, &sheet).unwrap();
+            assert_eq!(letters_of(&picture), word, "word {i}");
+        }
+        assert_eq!(paper_draw(paper, count, &sheet), Err(KC_ERR_ARGUMENT), "past the share");
+        let mut short = vec![0u8; 8];
+        assert_eq!(
+            unsafe { kc_paper_draw_word(paper, 0, sheet.as_ptr(), sheet.len(), CW, CH, 0, short.as_mut_ptr(), short.len()) },
+            KC_ERR_ARGUMENT
+        );
+        let mut len = 0usize;
+        assert_eq!(unsafe { kc_paper_word_text(paper, 0, short.as_mut_ptr(), 2, &mut len) }, KC_ERR_BUFFER);
+        assert_eq!(len, words.split(' ').next().unwrap().len(), "the length, for a second ask");
+        assert_eq!(kc_paper_close(paper), KC_OK);
+        for refused in [
+            paper_draw(paper, 0, &sheet).err(),
+            paper_text(paper).err(),
+            paper_compare(paper, words.as_bytes(), 0).err(),
+        ] {
+            assert_eq!(refused, Some(KC_ERR_HANDLE), "closed");
+        }
+        assert_eq!(kc_paper_close(paper), KC_ERR_HANDLE, "closed once");
+        assert_eq!(kc_close(wallet), KC_OK);
+    }
+}
+
+#[test]
+fn a_paper_share_is_compared_whole_here_and_found_on_a_clipboard() {
+    let _abi = abi();
+    let wallet = open(LEGAL.as_bytes()).unwrap();
+    let made = backup(wallet, 2, 3, 1, "pw", CHEAP_LABELS).unwrap();
+    let paper = paper_of(&made, 1);
+    let words = paper_text(paper).unwrap();
+    let list: Vec<&str> = words.split(' ').collect();
+
+    // Typed back: case and spacing folded, order and spelling kept.
+    assert_eq!(paper_compare(paper, words.as_bytes(), 0), Ok(true));
+    let shouted = format!(" \n{}\t ", words.to_uppercase().replace(' ', "  \n "));
+    assert_eq!(paper_compare(paper, shouted.as_bytes(), 0), Ok(true));
+    let mut swapped = list.clone();
+    swapped.swap(3, 4);
+    assert_eq!(paper_compare(paper, swapped.join(" ").as_bytes(), 0), Ok(false), "two words swapped");
+    assert_eq!(paper_compare(paper, list[..19].join(" ").as_bytes(), 0), Ok(false), "a word short");
+    assert_eq!(paper_compare(paper, format!("{words} academic").as_bytes(), 0), Ok(false), "a word over");
+    let mut misspelt = list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    misspelt[7].pop();
+    assert_eq!(paper_compare(paper, misspelt.join(" ").as_bytes(), 0), Ok(false), "a letter short");
+    assert_eq!(paper_compare(paper, b"", 0), Ok(false), "nothing typed");
+    // Only ASCII letters fold: a Kelvin sign is not a k.
+    if words.contains('k') {
+        let kelvin = words.replacen('k', "\u{212a}", 1);
+        assert_eq!(paper_compare(paper, kelvin.as_bytes(), 0), Ok(false));
+    }
+
+    // A clipboard holding it among other text, and one that does not.
+    let note = format!("my share:\n{}\nkeep safe", words.to_uppercase());
+    assert_eq!(paper_compare(paper, note.as_bytes(), 1), Ok(true));
+    assert_eq!(paper_compare(paper, note.as_bytes(), 0), Ok(false), "held, not typed");
+    assert_eq!(paper_compare(paper, words.as_bytes(), 1), Ok(true));
+    assert_eq!(paper_compare(paper, list[1..].join(" ").as_bytes(), 1), Ok(false), "part of it");
+    assert_eq!(paper_compare(paper, b"a shopping list", 1), Ok(false));
+
+    assert_eq!(paper_compare(paper, words.as_bytes(), 2), Err(KC_ERR_ARGUMENT), "no third way");
+    assert_eq!(paper_compare(paper, &[0xff, 0xfe], 0), Err(KC_ERR_ARGUMENT), "not UTF-8");
+    assert_eq!(unsafe { kc_paper_compare(paper, words.as_ptr(), words.len(), 0, core::ptr::null_mut()) }, KC_ERR_ARGUMENT);
+    assert_eq!(kc_paper_close(paper), KC_OK);
+    assert_eq!(kc_close(wallet), KC_OK);
+}
+
+#[test]
+fn a_paper_share_outlives_its_session_until_the_lock_and_its_number_names_nothing_else() {
+    let _abi = abi();
+    let wallet = open(LEGAL.as_bytes()).unwrap();
+    let made = backup(wallet, 2, 2, 0, "pw", CHEAP_LABELS).unwrap();
+    let paper = paper_of(&made, 0);
+    let quiz = quiz_new(wallet);
+    assert_eq!(kc_close(wallet), KC_OK);
+    let mut count = 0u8;
+    assert_eq!(unsafe { kc_paper_word_count(paper, &mut count) }, KC_OK, "the session closed, the share kept");
+    assert_eq!(count, 20);
+    // One counter for both tables: a quiz's number is no paper share, and a
+    // paper share's no quiz.
+    assert_ne!(quiz, paper);
+    assert_eq!(unsafe { kc_paper_word_count(quiz, &mut count) }, KC_ERR_HANDLE);
+    let mut position = 0u8;
+    assert_eq!(unsafe { kc_quiz_position(paper, 0, &mut position) }, KC_ERR_HANDLE);
+    assert_eq!(unsafe { kc_paper_word_count(wallet, &mut count) }, KC_ERR_HANDLE, "a session's number is none");
+    kc_close_all();
+    assert_eq!(unsafe { kc_paper_word_count(paper, &mut count) }, KC_ERR_HANDLE, "gone at the lock");
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn a_backup_that_cannot_hand_over_its_json_keeps_no_paper_share() {
+    let _abi = abi();
+    let wallet = open(LEGAL.as_bytes()).unwrap();
+    let before = words::papers().len();
+    let mut out = vec![0u8; 64];
+    let mut len = 0usize;
+    let code = unsafe {
+        kc_slip39_backup(
+            wallet, 2, 3, 1, b"pw".as_ptr(), 2, CHEAP_LABELS.as_ptr(), CHEAP_LABELS.len(),
+            out.as_mut_ptr(), out.len(), &mut len,
+        )
+    };
+    assert_eq!(code, KC_ERR_BUFFER);
+    assert!(len > out.len(), "the length, for a second ask");
+    assert_eq!(words::papers().len(), before, "no share kept for JSON nobody got");
+    // And none without paper.
+    let made = backup(wallet, 2, 3, 255, "pw", CHEAP_LABELS).unwrap();
+    assert!(made.as_array().unwrap().iter().all(|s| s.get("paper").is_none()));
+    assert_eq!(words::papers().len(), before);
+    assert_eq!(kc_close(wallet), KC_OK);
+}
+
+#[test]
+fn drawing_and_comparing_a_paper_share_leave_none_of_it_on_the_stack() {
+    let _abi = abi();
+    let wallet = open(LEGAL.as_bytes()).unwrap();
+    let made = backup(wallet, 2, 3, 2, "pw", CHEAP_LABELS).unwrap();
+    let paper = paper_of(&made, 2);
+    let words = paper_text(paper).unwrap();
+    let secrets = vec![words.as_bytes().to_vec()];
+    let sheet = test_sheet();
+    let typed = words.to_uppercase();
+    scrub::stack();
+    below(|| paper_draw(paper, 5, &sheet).unwrap());
+    assert_eq!(found_below(&secrets), None, "after kc_paper_draw_word");
+    assert!(below(|| paper_compare(paper, typed.as_bytes(), 0).unwrap()));
+    assert_eq!(found_below(&secrets), None, "after kc_paper_compare");
+    assert_eq!(kc_paper_close(paper), KC_OK);
+    assert_eq!(kc_close(wallet), KC_OK);
+}
+
+// ---------------------------------------------------------------------------
+// What a person types, kept in the core (ABI 48, step 3 of the owner's plan of
+// 30 November 2026).
+
+fn entry_new(list: u8) -> u64 {
+    let mut id = u64::MAX;
+    assert_eq!(unsafe { kc_entry_new(list, &mut id) }, KC_OK);
+    assert_ne!(id, 0);
+    id
+}
+
+/// Types [text] key by key: letters and spaces as they are, `<` as backspace.
+fn entry_type(entry: u64, text: &str) -> Result<(), i32> {
+    for b in text.bytes() {
+        let key = if b == b'<' { 8 } else { b };
+        let code = kc_entry_key(entry, key);
+        if code != KC_OK {
+            return Err(code);
+        }
+    }
+    Ok(())
+}
+
+fn entry_counts(entry: u64) -> Result<(u8, u8), i32> {
+    let (mut count, mut suggestions) = (0xa5u8, 0xa5u8);
+    let code = unsafe { kc_entry_counts(entry, &mut count, &mut suggestions) };
+    if code == KC_OK {
+        Ok((count, suggestions))
+    } else {
+        assert_eq!((count, suggestions), (0, 0), "a refusal left counts");
+        Err(code)
+    }
+}
+
+fn entry_state(entry: u64, index: u8) -> Result<u8, i32> {
+    let mut state = 0xa5u8;
+    let code = unsafe { kc_entry_word_state(entry, index, &mut state) };
+    if code == KC_OK { Ok(state) } else { Err(code) }
+}
+
+fn entry_text(entry: u64, which: u8, index: u8) -> Result<String, i32> {
+    let mut out = [0u8; 16];
+    let mut len = usize::MAX;
+    let code = unsafe { kc_entry_text(entry, which, index, out.as_mut_ptr(), out.len(), &mut len) };
+    if code == KC_OK { Ok(String::from_utf8(out[..len].to_vec()).unwrap()) } else { Err(code) }
+}
+
+/// Every word entry [entry] holds, read through the screen reader's door.
+fn entry_words(entry: u64) -> Vec<String> {
+    let (count, _) = entry_counts(entry).unwrap();
+    (0..count).map(|i| entry_text(entry, 0, i).unwrap()).collect()
+}
+
+fn entry_suggestions(entry: u64) -> Vec<String> {
+    let (_, n) = entry_counts(entry).unwrap();
+    (0..n).map(|i| entry_text(entry, 1, i).unwrap()).collect()
+}
+
+fn entry_draw(entry: u64, which: u8, index: u8, sheet: &[u8]) -> Result<Vec<u8>, i32> {
+    let mut out = vec![0xa5u8; 8 * usize::from(CW) * usize::from(CH) * 4];
+    let code = unsafe {
+        kc_entry_draw(entry, which, index, sheet.as_ptr(), sheet.len(), CW, CH, 0xffff_ffff, out.as_mut_ptr(), out.len())
+    };
+    if code == KC_OK { Ok(out) } else { Err(code) }
+}
+
+fn entry_paste(entry: u64, text: &[u8]) -> i32 {
+    let ptr = if text.is_empty() { core::ptr::null() } else { text.as_ptr() };
+    unsafe { kc_entry_paste(entry, ptr, text.len()) }
+}
+
+fn entry_open(entry: u64) -> Result<u64, i32> {
+    let mut handle = u64::MAX;
+    let code = unsafe { kc_entry_open(entry, &mut handle) };
+    if code == KC_OK {
+        Ok(handle)
+    } else {
+        assert_eq!(handle, 0, "a refusal left a handle");
+        Err(code)
+    }
+}
+
+#[test]
+fn both_lists_are_in_order_so_a_prefix_is_one_run() {
+    for list in [entry::List::Bip39, entry::List::Slip39] {
+        let words = list.words();
+        assert!(words.windows(2).all(|w| w[0] < w[1]), "{list:?} in order, no repeats");
+        assert!(words.iter().all(|w| (3..=8).contains(&w.len())), "{list:?} fits the cells");
+    }
+}
+
+#[test]
+fn a_phrase_typed_key_by_key_opens_the_wallet_it_spells() {
+    let _abi = abi();
+    let sheet = test_sheet();
+    for phrase in [LEGAL, LEGAL_24] {
+        let entry = entry_new(1);
+        entry_type(entry, phrase).unwrap();
+        let words: Vec<&str> = phrase.split(' ').collect();
+        assert_eq!(entry_counts(entry).unwrap().0 as usize, words.len());
+        assert_eq!(entry_words(entry), words);
+        for (i, word) in words.iter().enumerate() {
+            assert_eq!(letters_of(&entry_draw(entry, 0, i as u8, &sheet).unwrap()), *word, "word {i}");
+        }
+        let typed = entry_open(entry).unwrap();
+        let passed = open(phrase.as_bytes()).unwrap();
+        assert!(sessions_match(typed, passed).unwrap(), "the wallet the words spell");
+        assert_eq!(entry_words(entry), words, "the entry left as it was");
+        for handle in [typed, passed] {
+            assert_eq!(kc_close(handle), KC_OK);
+        }
+        assert_eq!(kc_entry_close(entry), KC_OK);
+        assert_eq!(kc_entry_close(entry), KC_ERR_HANDLE, "closed once");
+    }
+}
+
+#[test]
+fn keys_that_are_not_a_word_change_nothing() {
+    let _abi = abi();
+    let entry = entry_new(1);
+    // Spaces with no word to finish, and backspace on nothing.
+    entry_type(entry, "  <<").unwrap();
+    assert_eq!(entry_counts(entry).unwrap(), (0, 0));
+    entry_type(entry, "abstract").unwrap();
+    assert_eq!(entry_type(entry, "x"), Err(KC_ERR_ARGUMENT), "a ninth letter");
+    for key in [b'A', b'1', b'-', 0, 0x7f, 0xc3] {
+        assert_eq!(kc_entry_key(entry, key), KC_ERR_ARGUMENT, "key {key}");
+    }
+    assert_eq!(entry_words(entry), ["abstract"]);
+    // Backspace takes a word's letters, then the space after the word before.
+    entry_type(entry, "  ability<<<<<<<").unwrap();
+    assert_eq!(entry_words(entry), ["abstract"]);
+    assert_eq!(entry_state(entry, 0), Ok(1), "finished, and a word");
+    entry_type(entry, "<").unwrap();
+    assert_eq!(entry_suggestions(entry), ["abstract"], "being typed again");
+    entry_type(entry, &"<".repeat(8)).unwrap();
+    assert_eq!(entry_counts(entry).unwrap(), (0, 0));
+    // Twenty-four words for a phrase, thirty-three for a share.
+    for (list, most) in [(1u8, 24usize), (2, 33)] {
+        let entry = entry_new(list);
+        let word = if list == 1 { "abandon " } else { "academic " };
+        entry_type(entry, &word.repeat(most)).unwrap();
+        assert_eq!(entry_type(entry, "a"), Err(KC_ERR_ARGUMENT), "a word past the most");
+        assert_eq!(entry_counts(entry).unwrap().0 as usize, most);
+        assert_eq!(kc_entry_close(entry), KC_OK);
+    }
+    let mut id = 0u64;
+    // 3 is a private key's entry since ABI 50 (8c-3): no list, no words.
+    for list in [0u8, 4, 255] {
+        assert_eq!(unsafe { kc_entry_new(list, &mut id) }, KC_ERR_ARGUMENT);
+        assert_eq!(id, 0);
+    }
+    assert_eq!(kc_entry_close(entry), KC_OK);
+}
+
+#[test]
+fn each_word_says_whether_it_is_on_the_list_and_nothing_more() {
+    let _abi = abi();
+    let entry = entry_new(1);
+    entry_type(entry, "abandon xyz aban").unwrap();
+    assert_eq!((0..3).map(|i| entry_state(entry, i).unwrap()).collect::<Vec<_>>(), [1, 2, 0]);
+    entry_type(entry, "<<<<qq").unwrap();
+    assert_eq!(entry_state(entry, 2), Ok(2), "nothing on the list begins so");
+    entry_type(entry, "<<act").unwrap();
+    assert_eq!(entry_state(entry, 2), Ok(1), "a word, though longer ones begin so");
+    assert_eq!(entry_state(entry, 3), Err(KC_ERR_ARGUMENT));
+    // A share's words against SLIP-39's list.
+    let share = entry_new(2);
+    entry_type(share, "academic abandon acad").unwrap();
+    assert_eq!((0..3).map(|i| entry_state(share, i).unwrap()).collect::<Vec<_>>(), [1, 2, 0]);
+    for id in [entry, share] {
+        assert_eq!(kc_entry_close(id), KC_OK);
+    }
+}
+
+#[test]
+fn suggestions_are_the_list_s_words_that_begin_as_typed() {
+    let _abi = abi();
+    let sheet = test_sheet();
+    let entry = entry_new(1);
+    assert_eq!(entry_counts(entry).unwrap(), (0, 0), "none before a letter");
+    entry_type(entry, "act").unwrap();
+    assert_eq!(entry_suggestions(entry), ["act", "action", "actor", "actress"]);
+    assert_eq!(letters_of(&entry_draw(entry, 1, 1, &sheet).unwrap()), "action");
+    entry_type(entry, "<").unwrap();
+    let ac = entry_suggestions(entry);
+    assert_eq!(ac.len(), 4, "at most four");
+    assert!(ac.iter().all(|w| w.starts_with("ac")));
+    let listed: Vec<&str> = bip39::Language::English.words_by_prefix_iter("ac").take(4).collect();
+    assert_eq!(ac, listed);
+    entry_type(entry, "t").unwrap();
+    assert_eq!(kc_entry_take_suggestion(entry, 4), KC_ERR_ARGUMENT);
+    assert_eq!(kc_entry_take_suggestion(entry, 1), KC_OK);
+    assert_eq!(entry_words(entry), ["action"]);
+    assert_eq!(entry_counts(entry).unwrap(), (1, 0), "finished: no suggestions");
+    assert_eq!(kc_entry_take_suggestion(entry, 0), KC_ERR_ARGUMENT, "none to take");
+    entry_type(entry, "zzz").unwrap();
+    assert_eq!(entry_counts(entry).unwrap(), (2, 0), "nothing begins so");
+    assert_eq!(entry_draw(entry, 1, 0, &sheet), Err(KC_ERR_ARGUMENT));
+    assert_eq!(entry_draw(entry, 2, 0, &sheet), Err(KC_ERR_ARGUMENT), "which");
+    let share = entry_new(2);
+    entry_type(share, "acad").unwrap();
+    assert_eq!(entry_suggestions(share), ["academic"]);
+    assert_eq!(kc_entry_take_suggestion(share, 0), KC_OK);
+    assert_eq!(entry_words(share), ["academic"]);
+    for id in [entry, share] {
+        assert_eq!(kc_entry_close(id), KC_OK);
+    }
+}
+
+#[test]
+fn a_paste_is_folded_or_refused_whole() {
+    let _abi = abi();
+    let entry = entry_new(1);
+    let pasted = format!(
+        "\u{FEFF} {}\r\n",
+        LEGAL.replacen(' ', "\u{A0}", 3).replacen(' ', "\t", 2).replacen(' ', " \u{2013} ", 1).to_uppercase()
+    );
+    assert_eq!(entry_paste(entry, pasted.as_bytes()), KC_OK);
+    assert_eq!(entry_words(entry).join(" "), LEGAL);
+    assert_eq!(entry_counts(entry).unwrap().1, 0, "every word finished");
+    let typed = entry_open(entry).unwrap();
+    let passed = open(LEGAL.as_bytes()).unwrap();
+    assert!(sessions_match(typed, passed).unwrap());
+    for refused in [
+        &b"legal winner 1"[..],
+        "legal w\u{00EF}nner".as_bytes(),
+        b"legal\x00winner",
+        b"legal, winner",
+        b"legal winnerrrr",
+        &[0xffu8, 0xfe][..],
+    ] {
+        assert_eq!(entry_paste(entry, refused), KC_ERR_ARGUMENT, "{refused:?}");
+        assert_eq!(entry_words(entry).join(" "), LEGAL, "left as it was");
+    }
+    assert_eq!(entry_paste(entry, "abandon ".repeat(25).as_bytes()), KC_ERR_ARGUMENT);
+    assert_eq!(entry_paste(entry, b""), KC_OK);
+    assert_eq!(entry_counts(entry).unwrap(), (0, 0), "an empty paste empties it");
+    // The last word is finished with nothing after it: a part of a word reads
+    // as not on the list, and a letter typed next begins another word.
+    assert_eq!(entry_paste(entry, b"legal wi"), KC_OK);
+    assert_eq!(entry_counts(entry).unwrap(), (2, 0));
+    assert_eq!(entry_state(entry, 1), Ok(entry::WORD_NOT_ON_LIST));
+    entry_type(entry, "t").unwrap();
+    assert_eq!(entry_counts(entry).unwrap().0, 3);
+    entry_type(entry, "legal").unwrap();
+    assert_eq!(kc_entry_clear(entry), KC_OK);
+    assert_eq!(entry_counts(entry).unwrap(), (0, 0));
+    for handle in [typed, passed] {
+        assert_eq!(kc_close(handle), KC_OK);
+    }
+    assert_eq!(kc_entry_close(entry), KC_OK);
+}
+
+#[test]
+fn words_that_are_not_a_phrase_open_nothing() {
+    let _abi = abi();
+    let eleven: Vec<&str> = LEGAL.split(' ').take(11).collect();
+    for words in [
+        eleven.join(" "),
+        LEGAL.replacen("legal", "legul", 1),
+        "abandon ".repeat(12).trim_end().to_string(),
+        format!("{LEGAL} "),
+    ] {
+        let entry = entry_new(1);
+        entry_type(entry, &words).unwrap();
+        let opened = entry_open(entry);
+        if words.ends_with(' ') {
+            // The space after the last word is no word: the phrase opens.
+            assert_eq!(kc_close(opened.unwrap()), KC_OK);
+        } else {
+            assert_eq!(opened, Err(KC_ERR_PHRASE), "{words}");
+        }
+        assert_eq!(kc_entry_close(entry), KC_OK);
+    }
+    let share = entry_new(2);
+    entry_type(share, LEGAL).unwrap();
+    assert_eq!(entry_open(share), Err(KC_ERR_KIND), "a share's entry is no phrase");
+    assert_eq!(kc_entry_close(share), KC_OK);
+    assert_eq!(entry_open(share), Err(KC_ERR_HANDLE), "closed");
+}
+
+#[test]
+fn an_entry_lasts_until_the_lock_and_its_number_names_nothing_else() {
+    let _abi = abi();
+    let wallet = open(LEGAL.as_bytes()).unwrap();
+    let mut quiz = 0u64;
+    assert_eq!(unsafe { kc_quiz_new(wallet, &mut quiz) }, KC_OK);
+    let entry = entry_new(1);
+    entry_type(entry, "legal").unwrap();
+    // A quiz's number at an entry door, and an entry's at a quiz's or a paper
+    // share's, is unknown there.
+    assert_eq!(entry_counts(quiz), Err(KC_ERR_HANDLE));
+    let mut n = 0u8;
+    assert_eq!(unsafe { kc_paper_word_count(entry, &mut n) }, KC_ERR_HANDLE);
+    assert_eq!(unsafe { kc_quiz_position(entry, 0, &mut n) }, KC_ERR_HANDLE);
+    assert!(kc_close_all() >= 1);
+    for refused in [entry_counts(entry).err(), entry_text(entry, 0, 0).err(), entry_open(entry).err()] {
+        assert_eq!(refused, Some(KC_ERR_HANDLE), "gone with the lock");
+    }
+    assert_eq!(kc_entry_key(entry, b'a'), KC_ERR_HANDLE);
+}
+
+#[test]
+fn an_entry_never_moves_what_was_typed() {
+    // Its buffer is reserved when it is made and never grown: a reallocation
+    // would leave a copy of the words where it was.
+    for (list, word, most) in [(entry::List::Bip39, "abstract", 24usize), (entry::List::Slip39, "academic", 33)] {
+        let mut e = entry::Entry::new(list);
+        let before = e.buffer();
+        for _ in 0..most {
+            for b in word.bytes() {
+                e.key(b).unwrap();
+            }
+            e.key(b' ').unwrap();
+        }
+        assert_eq!(e.buffer(), before, "{list:?} at its most");
+        e.paste(word.repeat(1).as_bytes()).unwrap();
+        e.clear();
+        assert_eq!(e.count(), 0);
+    }
+}
+
+#[test]
+fn a_letter_taken_back_is_written_over() {
+    // A backspace leaves zeros where its letters were, not the letters just
+    // past the end of what is kept; clearing leaves zeros everywhere.
+    let mut e = entry::Entry::new(entry::List::Bip39);
+    for b in "abandon ".bytes() {
+        e.key(b).unwrap();
+    }
+    for _ in 0..4 {
+        e.key(entry::BACKSPACE).unwrap();
+    }
+    assert_eq!(e.count(), 1);
+    assert_eq!(e.past_end(4), [0; 4], "the letters taken back");
+    e.clear();
+    assert_eq!(e.past_end(8), [0; 8], "the letters cleared");
+}
+
+// ---------------------------------------------------------------------------
+// A share typed on the app's own keyboard (8c-2, ABI 49).
+
+fn entry_share(entry: u64) -> Result<[u8; KC_SHARE_FIELDS], i32> {
+    let mut out = [0xa5u8; KC_SHARE_FIELDS];
+    let code = unsafe { kc_entry_share(entry, out.as_mut_ptr(), out.len()) };
+    if code == KC_OK {
+        Ok(out)
+    } else {
+        assert_eq!(out, [0u8; KC_SHARE_FIELDS], "a refusal left fields");
+        Err(code)
+    }
+}
+
+fn paper_compare_entry(paper: u64, entry: u64) -> Result<bool, i32> {
+    let mut found = 7u8;
+    let code = unsafe { kc_paper_compare_entry(paper, entry, &mut found) };
+    if code == KC_OK {
+        assert!(found <= 1, "an answer of {found}");
+        Ok(found == 1)
+    } else {
+        assert_eq!(found, 0, "a refusal left an answer");
+        Err(code)
+    }
+}
+
+/// [words] with word [index] replaced by another word on SLIP-39's list: one
+/// word wrong, which RS1024 always catches.
+fn one_word_wrong(words: &str, index: usize) -> String {
+    let mut list: Vec<&str> = words.split(' ').collect();
+    list[index] = if list[index] == "academic" { "acid" } else { "academic" };
+    list.join(" ")
+}
+
+#[test]
+fn a_typed_share_says_its_fields_and_never_its_value() {
+    let _abi = abi();
+    for (phrase, count) in [(LEGAL, 20usize), (LEGAL_24, 33)] {
+        let wallet = open(phrase.as_bytes()).unwrap();
+        let made = backup(wallet, 3, 5, 4, "pw", CHEAP_LABELS).unwrap();
+        let paper = paper_of(&made, 4);
+        let words = paper_text(paper).unwrap();
+        let share = slip39::decode_share(&words).unwrap();
+        let entry = entry_new(2);
+        entry_type(entry, &words).unwrap();
+        let fields = entry_share(entry).unwrap();
+        let [high, low] = share.identifier.to_be_bytes();
+        assert_eq!(fields, [high, low, 1, share.iteration_exponent, 0, 1, 1, 4, 3], "one group, extendable, member 4 of three needed");
+        assert_eq!(format!("{high:02x}{low:02x}"), made[4]["set"].as_str().unwrap(), "the set its stored copies are labelled with");
+        assert_eq!(entry_words(entry).join(" "), words, "the entry left as it was");
+        assert_eq!(entry_words(entry).len(), count);
+
+        // Words that are not a share: one wrong, one off the list, one short,
+        // nothing at all.
+        let wrong = entry_new(2);
+        assert_eq!(entry_paste(wrong, one_word_wrong(&words, 6).as_bytes()), KC_OK);
+        assert_eq!(entry_share(wrong), Err(KC_ERR_SHARE), "one word wrong");
+        let off = format!("{} qqqq", &words[..words.rfind(' ').unwrap()]);
+        assert_eq!(entry_paste(wrong, off.as_bytes()), KC_OK);
+        assert_eq!(entry_share(wrong), Err(KC_ERR_SHARE), "a word off the list");
+        let short: Vec<&str> = words.split(' ').take(19).collect();
+        assert_eq!(entry_paste(wrong, short.join(" ").as_bytes()), KC_OK);
+        assert_eq!(entry_share(wrong), Err(KC_ERR_SHARE), "a word short");
+        assert_eq!(kc_entry_clear(wrong), KC_OK);
+        assert_eq!(entry_share(wrong), Err(KC_ERR_SHARE), "nothing typed");
+
+        // A phrase's entry is no share's; a short or missing buffer, a closed
+        // entry and a session's number refused.
+        let phrase_entry = entry_new(1);
+        entry_type(phrase_entry, LEGAL).unwrap();
+        assert_eq!(entry_share(phrase_entry), Err(KC_ERR_KIND));
+        let mut out = [0xa5u8; KC_SHARE_FIELDS];
+        assert_eq!(unsafe { kc_entry_share(entry, out.as_mut_ptr(), KC_SHARE_FIELDS - 1) }, KC_ERR_ARGUMENT);
+        assert_eq!(out, [0xa5u8; KC_SHARE_FIELDS], "nothing written past a short buffer");
+        assert_eq!(unsafe { kc_entry_share(entry, core::ptr::null_mut(), KC_SHARE_FIELDS) }, KC_ERR_ARGUMENT);
+        assert_eq!(entry_share(wallet), Err(KC_ERR_HANDLE));
+        for e in [entry, wrong, phrase_entry] {
+            assert_eq!(kc_entry_close(e), KC_OK);
+        }
+        assert_eq!(entry_share(entry), Err(KC_ERR_HANDLE), "closed");
+        assert_eq!(kc_paper_close(paper), KC_OK);
+        assert_eq!(kc_close(wallet), KC_OK);
+    }
+}
+
+#[test]
+fn a_paper_share_typed_back_on_the_keyboard_is_compared_here() {
+    let _abi = abi();
+    let wallet = open(LEGAL.as_bytes()).unwrap();
+    let made = backup(wallet, 2, 3, 1, "pw", CHEAP_LABELS).unwrap();
+    let paper = paper_of(&made, 1);
+    let words = paper_text(paper).unwrap();
+    let entry = entry_new(2);
+    assert_eq!(paper_compare_entry(paper, entry), Ok(false), "nothing typed");
+    // Typed key by key: a letter short, then the whole share — finished or
+    // not — then a word over, then taken back.
+    entry_type(entry, &words[..words.len() - 1]).unwrap();
+    assert_eq!(paper_compare_entry(paper, entry), Ok(false), "a letter short");
+    entry_type(entry, &words[words.len() - 1..]).unwrap();
+    assert_eq!(paper_compare_entry(paper, entry), Ok(true), "the last word not yet finished");
+    entry_type(entry, " ").unwrap();
+    assert_eq!(paper_compare_entry(paper, entry), Ok(true));
+    entry_type(entry, "academic ").unwrap();
+    assert_eq!(paper_compare_entry(paper, entry), Ok(false), "a word over");
+    entry_type(entry, "<<<<<<<<<").unwrap();
+    assert_eq!(paper_compare_entry(paper, entry), Ok(true), "taken back");
+    assert_eq!(entry_words(entry).join(" "), words, "the entry left as it was");
+    // One word wrong, and another share of the same backup.
+    let wrong = entry_new(2);
+    assert_eq!(entry_paste(wrong, one_word_wrong(&words, 9).as_bytes()), KC_OK);
+    assert_eq!(paper_compare_entry(paper, wrong), Ok(false), "one word wrong");
+    let other = paper_of(&backup(wallet, 2, 3, 1, "pw", CHEAP_LABELS).unwrap(), 1);
+    assert_eq!(entry_paste(wrong, paper_text(other).unwrap().as_bytes()), KC_OK);
+    assert_eq!(paper_compare_entry(paper, wrong), Ok(false), "another backup's share");
+    assert_eq!(paper_compare_entry(other, wrong), Ok(true));
+    // A phrase's entry, a closed paper share or entry, and no answer to write.
+    let phrase_entry = entry_new(1);
+    assert_eq!(paper_compare_entry(paper, phrase_entry), Err(KC_ERR_KIND));
+    assert_eq!(unsafe { kc_paper_compare_entry(paper, entry, core::ptr::null_mut()) }, KC_ERR_ARGUMENT);
+    assert_eq!(kc_paper_close(other), KC_OK);
+    assert_eq!(paper_compare_entry(other, wrong), Err(KC_ERR_HANDLE), "the paper share closed");
+    assert_eq!(kc_entry_close(wrong), KC_OK);
+    assert_eq!(paper_compare_entry(paper, wrong), Err(KC_ERR_HANDLE), "the entry closed");
+    for e in [entry, phrase_entry] {
+        assert_eq!(kc_entry_close(e), KC_OK);
+    }
+    assert_eq!(kc_paper_close(paper), KC_OK);
+    assert_eq!(kc_close(wallet), KC_OK);
+}
+
+#[test]
+fn a_typed_share_read_compared_and_restored_leaves_none_of_it_on_the_stack() {
+    let _abi = abi();
+    let wallet = open(LEGAL.as_bytes()).unwrap();
+    let made = backup(wallet, 2, 3, 2, "pw", CHEAP_LABELS).unwrap();
+    let paper = paper_of(&made, 2);
+    let words = paper_text(paper).unwrap();
+    let secrets = vec![words.as_bytes().to_vec()];
+    let entry = entry_new(2);
+    assert_eq!(entry_paste(entry, words.to_uppercase().as_bytes()), KC_OK);
+    let one = serde_json::Value::Array(vec![bodies(&made, 3)[0].clone()]);
+    scrub::stack();
+    below(|| entry_share(entry).unwrap());
+    assert_eq!(found_below(&secrets), None, "after kc_entry_share");
+    assert!(below(|| paper_compare_entry(paper, entry).unwrap()));
+    assert_eq!(found_below(&secrets), None, "after kc_paper_compare_entry");
+    let restored = below(|| restore(&one, entry, 0, "pw").unwrap());
+    assert_eq!(found_below(&secrets), None, "after kc_slip39_restore");
+    assert_eq!(sessions_match(restored, wallet), Ok(true));
+    assert_eq!(kc_entry_close(entry), KC_OK);
+    assert_eq!(kc_paper_close(paper), KC_OK);
+    assert_eq!(kc_close(restored), KC_OK);
+    assert_eq!(kc_close(wallet), KC_OK);
+}
+
+#[test]
+fn typing_and_opening_a_phrase_leave_none_of_it_on_the_stack() {
+    let _abi = abi();
+    let sheet = test_sheet();
+    let secrets = vec![LEGAL.as_bytes().to_vec()];
+    let entry = entry_new(1);
+    scrub::stack();
+    below(|| entry_type(entry, LEGAL).unwrap());
+    assert_eq!(found_below(&secrets), None, "after kc_entry_key");
+    assert_eq!(below(|| entry_paste(entry, LEGAL.as_bytes())), KC_OK);
+    assert_eq!(found_below(&secrets), None, "after kc_entry_paste");
+    below(|| entry_draw(entry, 0, 3, &sheet).unwrap());
+    assert_eq!(found_below(&secrets), None, "after kc_entry_draw");
+    let handle = below(|| entry_open(entry).unwrap());
+    assert_eq!(found_below(&secrets), None, "after kc_entry_open");
+    assert_eq!(kc_entry_close(entry), KC_OK);
+    assert_eq!(kc_close(handle), KC_OK);
+}
+
+#[test]
+fn the_scan_finds_a_phrase_s_text_left_on_the_stack_its_last_letters_too() {
+    // The control for the text the stack tests of steps 2b and 3 look for: a
+    // phrase whose length is no multiple of sixteen is found whole, and by its
+    // last sixteen bytes alone — the needle that ended the short last chunk
+    // the scan once read past (4 December 2026).
+    /// A frame of its own, so that the copy lies below the pad in either
+    /// build, not wherever an inlined closure's locals land.
+    #[inline(never)]
+    fn leave(part: &[u8]) {
+        let mut copy = [0u8; 96];
+        copy[..part.len()].copy_from_slice(part);
+        core::hint::black_box(&copy);
+    }
+    let secrets = vec![LEGAL.as_bytes().to_vec()];
+    assert_ne!(LEGAL.len() % 16, 0);
+    for part in [LEGAL.as_bytes(), &LEGAL.as_bytes()[LEGAL.len() - 16..]] {
+        scrub::stack();
+        below(|| leave(core::hint::black_box(part)));
+        assert!(found_below(&secrets).is_some(), "{} bytes left: the scan found nothing", part.len());
+    }
+    scrub::stack();
+}
+
+// ---------------------------------------------------------------------------
+// A private key typed on the app's own keyboard (8c-3, ABI 50).
+
+const KEY_LIST: u8 = 3;
+
+/// A sheet of the 94 printable characters, glyph k (for `!` + k) all of
+/// coverage 10 + k, so a picture says which characters it shows.
+fn printable_sheet() -> Vec<u8> {
+    let cell = usize::from(CW) * usize::from(CH);
+    (0..94u8).flat_map(|k| std::iter::repeat_n(10 + k, cell)).collect()
+}
+
+/// The characters a picture drawn from [`printable_sheet`] shows.
+fn characters_of(picture: &[u8]) -> String {
+    (0..8)
+        .filter_map(|cell| {
+            let alpha = picture[(cell * usize::from(CW)) * 4 + 3];
+            (alpha != 0).then(|| char::from(b'!' + (alpha - 10)))
+        })
+        .collect()
+}
+
+fn key_entry(text: &str) -> u64 {
+    let entry = entry_new(KEY_LIST);
+    assert_eq!(entry_paste(entry, text.as_bytes()), KC_OK, "{text}");
+    entry
+}
+
+fn entry_length(entry: u64) -> Result<u16, i32> {
+    let mut length = 0xa5a5u16;
+    let code = unsafe { kc_entry_length(entry, &mut length) };
+    if code == KC_OK {
+        Ok(length)
+    } else {
+        assert_eq!(length, 0, "a refusal left a length");
+        Err(code)
+    }
+}
+
+type KeyDetail = [u8; KC_KEY_DETAIL];
+
+/// Reads [entry] as [form] for [curve]: the session and the detail, or the
+/// refusal and the detail.
+fn open_typed(entry: u64, form: u8, curve: i32) -> Result<(u64, KeyDetail), (i32, KeyDetail)> {
+    let mut handle = u64::MAX;
+    let mut detail = [0xa5u8; KC_KEY_DETAIL];
+    let code =
+        unsafe { kc_entry_open_key(entry, form, curve, &mut handle, detail.as_mut_ptr(), detail.len()) };
+    if code == KC_OK {
+        assert_ne!(handle, 0);
+        Ok((handle, detail))
+    } else {
+        assert_eq!(handle, 0, "a refusal left a handle");
+        Err((code, detail))
+    }
+}
+
+/// [text] read as [form] for [curve] from an entry of its own, closed after.
+fn read_key(text: &str, form: u8, curve: i32) -> Result<(u64, KeyDetail), (i32, KeyDetail)> {
+    let entry = key_entry(text);
+    let read = open_typed(entry, form, curve);
+    assert_eq!(kc_entry_close(entry), KC_OK);
+    read
+}
+
+/// Why [text] is not a key in [form]: the detail's first byte, the rest zero.
+fn key_problem(text: &str, form: u8, curve: i32) -> u8 {
+    match read_key(text, form, curve) {
+        Err((KC_ERR_KEY_TEXT, detail)) => {
+            assert_eq!(detail[1..], [0, 0, 0], "{text}: a problem's detail is its first byte");
+            assert_ne!(detail[0], 0, "{text}: a problem with no code");
+            detail[0]
+        }
+        other => panic!("{text}: {other:?}"),
+    }
+}
+
+/// [text] refused as no key on the curve, its detail all zeros.
+fn key_out_of_range(text: &str, form: u8, curve: i32) {
+    assert_eq!(read_key(text, form, curve), Err((KC_ERR_KEY, [0; KC_KEY_DETAIL])), "{text}");
+}
+
+/// Base58Check of [payload], as Bitcoin writes a WIF.
+fn check58(payload: &[u8]) -> String {
+    let checksum = Sha256::digest(Sha256::digest(payload));
+    let mut all = payload.to_vec();
+    all.extend_from_slice(&checksum[..4]);
+    solana::base58(&all)
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The compressed public key of [secret], from a session opened on it as
+/// bytes — what a key read from text must give.
+fn secp_public_of(secret: &[u8; 32]) -> Vec<u8> {
+    let key = open_key(KC_CURVE_SECP256K1, secret).unwrap();
+    let public = public_key(key, "m", KC_PUBLIC_KEY_COMPRESSED).unwrap();
+    assert_eq!(kc_close(key), KC_OK);
+    public
+}
+
+fn ed_public_of(secret: &[u8; 32]) -> [u8; 32] {
+    keys::ed25519_public_key(&keys::ed25519_key(secret))
+}
+
+/// secp256k1's order, `n`: the first 32 bytes that are no key.
+const SECP_ORDER: &str = "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141";
+
+#[test]
+fn the_key_codes_are_the_header_s() {
+    use key_text::Problem;
+    for (problem, code) in [
+        (Problem::NotThisFormat, KC_KEY_PROBLEM_NOT_THIS_FORMAT),
+        (Problem::KeypairMismatch, KC_KEY_PROBLEM_KEYPAIR_MISMATCH),
+        (Problem::NotAKey, KC_KEY_PROBLEM_NOT_A_KEY),
+        (Problem::TestNetwork, KC_KEY_PROBLEM_TEST_NETWORK),
+        (Problem::NotBitcoin, KC_KEY_PROBLEM_NOT_BITCOIN),
+        (Problem::UnknownForm, KC_KEY_PROBLEM_UNKNOWN_FORM),
+        (Problem::Script, KC_KEY_PROBLEM_SCRIPT),
+        (Problem::SegwitNeedsCompressed, KC_KEY_PROBLEM_SEGWIT_NEEDS_COMPRESSED),
+        (Problem::Encrypted, KC_KEY_PROBLEM_ENCRYPTED),
+        (Problem::MiniKey, KC_KEY_PROBLEM_MINI_KEY),
+        (Problem::BareHex, KC_KEY_PROBLEM_BARE_HEX),
+        (Problem::ExtendedKey, KC_KEY_PROBLEM_EXTENDED_KEY),
+        (Problem::Address, KC_KEY_PROBLEM_ADDRESS),
+    ] {
+        assert_eq!(problem as u8, code, "{problem:?}");
+    }
+    assert_eq!(
+        [key_text::FORM_HEX, key_text::FORM_SOLANA, key_text::FORM_WIF, key_text::FORM_BITCOIN],
+        [KC_KEY_FORM_HEX, KC_KEY_FORM_SOLANA, KC_KEY_FORM_WIF, KC_KEY_FORM_BITCOIN]
+    );
+    assert_eq!(KC_ERR_KEY_TEXT, 19);
+    assert_eq!(KC_SEALED_KEY_LEN, 60);
+}
+
+#[test]
+fn a_hex_digit_is_read_right_for_every_byte() {
+    for c in 0..=255u8 {
+        let expected = (c as char).to_digit(16).filter(|_| c.is_ascii()).map(|d| d as u8);
+        let (value, valid) = key_text::nibble(c);
+        match expected {
+            Some(d) => assert_eq!((value, valid), (d, 1), "{c:#04x}"),
+            None => assert_eq!((value, valid), (0, 0), "{c:#04x}"),
+        }
+    }
+}
+
+#[test]
+fn a_key_entry_takes_printable_ascii_and_nothing_else() {
+    let _abi = abi();
+    let entry = entry_new(KEY_LIST);
+    entry_type(entry, "a!~Z09").unwrap();
+    assert_eq!(entry_length(entry), Ok(6));
+    assert_eq!(entry_counts(entry), Ok((1, 0)), "one piece, no suggestions");
+    assert_eq!(entry_text(entry, 0, 0).as_deref(), Ok("a!~Z09"));
+    assert_eq!(entry_state(entry, 0), Ok(entry::WORD_ON_LIST), "nothing to mark");
+    for refused in [0x7f, 0x1f, 0x80, 0xff, b'\t', b'\n', 0] {
+        assert_eq!(kc_entry_key(entry, refused), KC_ERR_ARGUMENT, "{refused:#04x}");
+    }
+    assert_eq!(kc_entry_key(entry, b' '), KC_OK, "a space changes nothing");
+    assert_eq!(entry_length(entry), Ok(6));
+    assert_eq!(kc_entry_key(entry, 8), KC_OK);
+    assert_eq!(entry_text(entry, 0, 0).as_deref(), Ok("a!~Z0"));
+    assert_eq!(
+        entry::with_entry_mut(entry, |e| Ok(e.past_end(1))),
+        Ok(vec![0]),
+        "the character taken back is written over"
+    );
+    assert_eq!(entry_text(entry, 1, 0), Err(KC_ERR_ARGUMENT), "no suggestion");
+    assert_eq!(kc_entry_take_suggestion(entry, 0), KC_ERR_ARGUMENT);
+    assert_eq!(entry_paste(entry, "x".repeat(320).as_bytes()), KC_OK);
+    assert_eq!(entry_length(entry), Ok(320));
+    assert_eq!(kc_entry_key(entry, b'y'), KC_ERR_ARGUMENT, "past 320");
+    assert_eq!(entry_counts(entry), Ok((40, 0)));
+    assert_eq!(entry_text(entry, 0, 39).as_deref(), Ok("xxxxxxxx"));
+    assert_eq!(entry_text(entry, 0, 40), Err(KC_ERR_ARGUMENT));
+    assert_eq!(kc_entry_clear(entry), KC_OK);
+    assert_eq!(entry_length(entry), Ok(0));
+    assert_eq!(entry_counts(entry), Ok((0, 0)));
+    assert_eq!(kc_entry_close(entry), KC_OK);
+    assert_eq!(entry_length(entry), Err(KC_ERR_HANDLE));
+    assert_eq!(unsafe { kc_entry_length(entry, core::ptr::null_mut()) }, KC_ERR_ARGUMENT);
+}
+
+#[test]
+fn a_key_entry_never_moves_what_was_typed() {
+    let mut e = entry::Entry::new(entry::List::Key);
+    let before = e.buffer();
+    assert_eq!(before.1, entry::MAX_KEY_TEXT);
+    for i in 0..entry::MAX_KEY_TEXT {
+        e.key(b'!' + (i % 94) as u8).unwrap();
+    }
+    assert_eq!(e.key(b'a'), Err(Refusal::Argument));
+    assert_eq!(e.buffer(), before, "at its most");
+    for _ in 0..4 {
+        e.key(entry::BACKSPACE).unwrap();
+    }
+    assert_eq!(e.past_end(4), [0; 4]);
+}
+
+#[test]
+fn a_paste_into_a_key_entry_drops_white_space_and_refuses_the_rest_whole() {
+    let _abi = abi();
+    let entry = key_entry("abc");
+    assert_eq!(entry_paste(entry, " \t5Hue\r\n CGU\u{FEFF}8 \u{00A0}\u{2003}".as_bytes()), KC_OK);
+    assert_eq!(entry_text(entry, 0, 0).as_deref(), Ok("5HueCGU8"));
+    for refused in [
+        "abc\u{e9}".as_bytes(),
+        "ab\u{0}c".as_bytes(),
+        "a\u{200B}b".as_bytes(),
+        "a\u{7f}b".as_bytes(),
+        &[0xff, b'a'],
+        "x".repeat(321).as_bytes(),
+    ] {
+        assert_eq!(entry_paste(entry, refused), KC_ERR_ARGUMENT, "{refused:?}");
+        assert_eq!(entry_text(entry, 0, 0).as_deref(), Ok("5HueCGU8"), "as it was");
+    }
+    assert_eq!(entry_paste(entry, format!("{}   \n", "x".repeat(320)).as_bytes()), KC_OK);
+    assert_eq!(entry_length(entry), Ok(320));
+    assert_eq!(entry_paste(entry, b""), KC_OK);
+    assert_eq!(entry_length(entry), Ok(0), "an empty paste empties it");
+    assert_eq!(kc_entry_close(entry), KC_OK);
+}
+
+#[test]
+fn a_key_entry_is_drawn_from_the_printable_sheet_eight_characters_at_a_time() {
+    let _abi = abi();
+    let entry = key_entry("0x!~abcdefXYZ");
+    let printable = printable_sheet();
+    assert_eq!(entry_counts(entry), Ok((2, 0)));
+    assert_eq!(characters_of(&entry_draw(entry, 0, 0, &printable).unwrap()), "0x!~abcd");
+    assert_eq!(characters_of(&entry_draw(entry, 0, 1, &printable).unwrap()), "efXYZ");
+    assert_eq!(entry_text(entry, 0, 1).as_deref(), Ok("efXYZ"));
+    assert_eq!(entry_draw(entry, 0, 2, &printable), Err(KC_ERR_ARGUMENT));
+    assert_eq!(entry_draw(entry, 1, 0, &printable), Err(KC_ERR_ARGUMENT), "no suggestion");
+    assert_eq!(entry_draw(entry, 0, 0, &test_sheet()), Err(KC_ERR_ARGUMENT), "the letters' sheet");
+    let words = entry_new(1);
+    entry_type(words, "abandon").unwrap();
+    assert_eq!(entry_draw(words, 0, 0, &printable), Err(KC_ERR_ARGUMENT), "a word from the key's sheet");
+    assert_eq!(letters_of(&entry_draw(words, 0, 0, &test_sheet()).unwrap()), "abandon");
+    assert_eq!(kc_entry_close(words), KC_OK);
+    assert_eq!(kc_entry_close(entry), KC_OK);
+}
+
+#[test]
+fn a_key_entry_is_no_phrase_and_no_share_and_a_word_entry_is_no_key() {
+    let _abi = abi();
+    let entry = key_entry("abandon");
+    assert_eq!(entry_open(entry), Err(KC_ERR_KIND));
+    assert_eq!(entry_share(entry), Err(KC_ERR_KIND));
+    assert!(matches!(entry::words_of(entry, entry::List::Bip39), Err(Refusal::Kind)));
+    assert_eq!(kc_entry_close(entry), KC_OK);
+    let words = entry_new(1);
+    entry_type(words, LEGAL).unwrap();
+    assert_eq!(
+        open_typed(words, KC_KEY_FORM_HEX, KC_CURVE_SECP256K1_EVM),
+        Err((KC_ERR_KIND, [0; KC_KEY_DETAIL]))
+    );
+    assert_eq!(kc_entry_close(words), KC_OK);
+    assert_eq!(
+        open_typed(words, KC_KEY_FORM_HEX, KC_CURVE_SECP256K1_EVM),
+        Err((KC_ERR_HANDLE, [0; KC_KEY_DETAIL]))
+    );
+    let mut id = 9u64;
+    assert_eq!(unsafe { kc_entry_new(4, &mut id) }, KC_ERR_ARGUMENT);
+    assert_eq!(id, 0);
+}
+
+#[test]
+fn open_key_refuses_null_pointers_and_a_short_detail_before_anything() {
+    let _abi = abi();
+    let entry = key_entry(&hex_of(&[7u8; 32]));
+    let mut handle = 9u64;
+    let mut detail = [9u8; KC_KEY_DETAIL];
+    let (form, curve) = (KC_KEY_FORM_HEX, KC_CURVE_SECP256K1_EVM);
+    assert_eq!(
+        unsafe { kc_entry_open_key(entry, form, curve, core::ptr::null_mut(), detail.as_mut_ptr(), 4) },
+        KC_ERR_ARGUMENT
+    );
+    assert_eq!(
+        unsafe { kc_entry_open_key(entry, form, curve, &mut handle, core::ptr::null_mut(), 4) },
+        KC_ERR_ARGUMENT
+    );
+    assert_eq!(unsafe { kc_entry_open_key(entry, form, curve, &mut handle, detail.as_mut_ptr(), 3) }, KC_ERR_ARGUMENT);
+    assert_eq!(kc_entry_close(entry), KC_OK);
+}
+
+#[test]
+fn each_form_opens_only_on_its_released_networks_curves() {
+    let _abi = abi();
+    let all = [
+        KC_CURVE_SECP256K1,
+        KC_CURVE_ED25519,
+        KC_CURVE_SECP256K1_BITCOIN,
+        KC_CURVE_SECP256K1_EVM,
+        KC_CURVE_ED25519_SOLANA,
+        KC_CURVE_SECP256K1_TRON,
+        KC_CURVE_SECP256K1_XRP,
+        KC_CURVE_SECP256K1_COSMOS,
+        KC_CURVE_ED25519_STELLAR,
+        KC_CURVE_ED25519_SUI,
+        KC_CURVE_ED25519_ALGORAND,
+        KC_CURVE_ED25519_TEZOS,
+        KC_CURVE_SECP256K1_FILECOIN,
+        KC_CURVE_SECP256K1_ICP,
+        KC_CURVE_SECP256K1_KASPA,
+        KC_CURVE_SECP256K1_ZCASH,
+        16,
+        -1,
+    ];
+    let takes = [
+        (KC_KEY_FORM_HEX, vec![KC_CURVE_SECP256K1_EVM, KC_CURVE_SECP256K1_TRON]),
+        (KC_KEY_FORM_SOLANA, vec![KC_CURVE_ED25519_SOLANA]),
+        (KC_KEY_FORM_WIF, vec![KC_CURVE_SECP256K1_ZCASH]),
+        (KC_KEY_FORM_BITCOIN, vec![KC_CURVE_SECP256K1_BITCOIN]),
+        (0, vec![]),
+        (5, vec![]),
+    ];
+    // Text that is no key in any form: an allowed pair reads it and refuses
+    // it as text; any other pair is refused before it is read.
+    let entry = key_entry("nothing");
+    for (form, curves) in takes {
+        for curve in all {
+            let code = open_typed(entry, form, curve).unwrap_err().0;
+            if curves.contains(&curve) {
+                assert_eq!(code, KC_ERR_KEY_TEXT, "form {form} on curve {curve}");
+            } else {
+                assert_eq!(code, KC_ERR_ARGUMENT, "form {form} on curve {curve}");
+            }
+        }
+    }
+    assert_eq!(kc_entry_close(entry), KC_OK);
+}
+
+#[test]
+fn hex_opens_an_evm_or_a_tron_key_with_or_without_0x() {
+    let _abi = abi();
+    let secret: [u8; 32] = sequence(91, 32).try_into().unwrap();
+    let public = secp_public_of(&secret);
+    let lower = hex_of(&secret);
+    let mixed: String = lower
+        .chars()
+        .enumerate()
+        .map(|(i, c)| if i % 2 == 0 { c.to_ascii_uppercase() } else { c })
+        .collect();
+    for text in [lower.clone(), format!("0x{lower}"), format!("0X{}", lower.to_uppercase()), mixed] {
+        for curve in [KC_CURVE_SECP256K1_EVM, KC_CURVE_SECP256K1_TRON] {
+            let (key, detail) = read_key(&text, KC_KEY_FORM_HEX, curve).unwrap();
+            assert_eq!(detail, [0; KC_KEY_DETAIL], "{text}");
+            assert_eq!(public_key(key, "m", KC_PUBLIC_KEY_COMPRESSED).unwrap(), public, "{text}");
+            assert_eq!(kc_close(key), KC_OK);
+        }
+    }
+    let (evm, _) = read_key(&lower, KC_KEY_FORM_HEX, KC_CURVE_SECP256K1_EVM).unwrap();
+    assert_eq!(sign(evm, "m", &[9u8; 32]), Err(KC_ERR_TRANSACTION_ONLY), "an EVM key signs no digest (O43)");
+    assert_eq!(kc_close(evm), KC_OK);
+    for text in [
+        &lower[1..],
+        &format!("{lower}0"),
+        &format!("{}g", &lower[1..]),
+        &format!("0x0x{lower}"),
+        &format!("x{lower}"),
+        &format!("00{lower}"),
+        "",
+        "0x",
+    ] {
+        assert_eq!(
+            key_problem(text, KC_KEY_FORM_HEX, KC_CURVE_SECP256K1_EVM),
+            KC_KEY_PROBLEM_NOT_THIS_FORMAT,
+            "{text}"
+        );
+    }
+    for text in ["0".repeat(64), "f".repeat(64), SECP_ORDER.to_string()] {
+        for curve in [KC_CURVE_SECP256K1_EVM, KC_CURVE_SECP256K1_TRON] {
+            key_out_of_range(&text, KC_KEY_FORM_HEX, curve);
+        }
+    }
+    // One below the order is a key.
+    let below_order = format!("{}40", &SECP_ORDER[..62]);
+    let (key, _) = read_key(&below_order, KC_KEY_FORM_HEX, KC_CURVE_SECP256K1_TRON).unwrap();
+    assert_eq!(kc_close(key), KC_OK);
+}
+
+#[test]
+fn a_solana_keypair_opens_in_all_three_forms_and_its_halves_must_agree() {
+    let _abi = abi();
+    let secret: [u8; 32] = sequence(92, 32).try_into().unwrap();
+    let public = ed_public_of(&secret);
+    let pair: Vec<u8> = secret.iter().chain(public.iter()).copied().collect();
+    let list = |bytes: &[u8], spaced: bool| {
+        let numbers: Vec<String> = bytes.iter().map(u8::to_string).collect();
+        if spaced { format!("[ {} ]", numbers.join(",\n  ")) } else { format!("[{}]", numbers.join(",")) }
+    };
+    let forms = |bytes: &[u8]| {
+        vec![
+            solana::base58(bytes),
+            list(bytes, false),
+            list(bytes, true),
+            hex_of(bytes),
+            hex_of(bytes).to_uppercase(),
+        ]
+    };
+    for text in forms(&pair) {
+        let (key, detail) = read_key(&text, KC_KEY_FORM_SOLANA, KC_CURVE_ED25519_SOLANA).unwrap();
+        assert_eq!(detail, [0; KC_KEY_DETAIL]);
+        assert_eq!(ed_public_key(key, "m").unwrap(), public, "{text}");
+        assert_eq!(ed_sign(key, "m", b"x"), Err(KC_ERR_UNSHOWN), "signs only what was read (O58)");
+        assert_eq!(kc_close(key), KC_OK);
+    }
+    let mut mismatched = pair.clone();
+    mismatched[40] ^= 1;
+    for text in forms(&mismatched) {
+        assert_eq!(
+            key_problem(&text, KC_KEY_FORM_SOLANA, KC_CURVE_ED25519_SOLANA),
+            KC_KEY_PROBLEM_KEYPAIR_MISMATCH,
+            "{text}"
+        );
+    }
+    let numbers: Vec<String> = pair.iter().map(u8::to_string).collect();
+    let with = |i: usize, n: &str| {
+        let mut changed = numbers.clone();
+        changed[i] = n.to_string();
+        format!("[{}]", changed.join(","))
+    };
+    for text in [
+        solana::base58(&pair[..63]),
+        solana::base58(&[pair.as_slice(), &[1]].concat()),
+        list(&pair[..63], false),
+        list(&[pair.as_slice(), &[1]].concat(), false),
+        hex_of(&pair)[1..].to_string(),
+        format!("{}0", hex_of(&pair)),
+        format!("0x{}", hex_of(&pair)),
+        with(3, "256"),
+        with(3, "-1"),
+        with(3, "01"),
+        with(3, "1.0"),
+        with(3, "1e2"),
+        with(3, ""),
+        with(3, "\"1\""),
+        format!("{},]", &list(&pair, false)[..list(&pair, false).len() - 1]),
+        list(&pair, false)[..list(&pair, false).len() - 1].to_string(),
+        with(3, "-00"),
+        with(3, "-01"),
+        with(3, "+1"),
+        "[]".to_string(),
+        "[[1]]".to_string(),
+        String::new(),
+    ] {
+        assert_eq!(
+            key_problem(&text, KC_KEY_FORM_SOLANA, KC_CURVE_ED25519_SOLANA),
+            KC_KEY_PROBLEM_NOT_THIS_FORMAT,
+            "{text}"
+        );
+    }
+    // `-0` is `jsonDecode`'s integer 0, and the module took it as a byte: so
+    // does the core (found by the app's differential test, 4 December 2026).
+    let zeroed: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let zeroed_pair: Vec<u8> = zeroed.iter().chain(ed_public_of(&zeroed).iter()).copied().collect();
+    let mut numbers: Vec<String> = zeroed_pair.iter().map(u8::to_string).collect();
+    numbers[0] = "-0".to_string();
+    let (key, _) =
+        read_key(&format!("[{}]", numbers.join(",")), KC_KEY_FORM_SOLANA, KC_CURVE_ED25519_SOLANA).unwrap();
+    assert_eq!(ed_public_key(key, "m").unwrap(), ed_public_of(&zeroed));
+    assert_eq!(kc_close(key), KC_OK);
+}
+
+#[test]
+fn a_zcash_wif_opens_and_every_other_payload_is_refused() {
+    let _abi = abi();
+    let secret: [u8; 32] = sequence(93, 32).try_into().unwrap();
+    let payload = |version: u8, key: &[u8], flag: Option<u8>| {
+        let mut p = vec![version];
+        p.extend_from_slice(key);
+        p.extend(flag);
+        check58(&p)
+    };
+    let wif = payload(0x80, &secret, Some(1));
+    let (key, detail) = read_key(&wif, KC_KEY_FORM_WIF, KC_CURVE_SECP256K1_ZCASH).unwrap();
+    assert_eq!(detail, [0; KC_KEY_DETAIL]);
+    assert_eq!(public_key(key, "m", KC_PUBLIC_KEY_COMPRESSED).unwrap(), secp_public_of(&secret));
+    assert_eq!(kc_close(key), KC_OK);
+    let mut changed = wif.clone().into_bytes();
+    changed[20] = if changed[20] == b'2' { b'3' } else { b'2' };
+    for text in [
+        payload(0x80, &secret, None),
+        payload(0xEF, &secret, Some(1)),
+        payload(0x80, &secret, Some(2)),
+        payload(0x80, &secret[..31], Some(1)),
+        String::from_utf8(changed).unwrap(),
+        hex_of(&secret),
+        format!("p2pkh:{wif}"),
+        String::new(),
+    ] {
+        assert_eq!(
+            key_problem(&text, KC_KEY_FORM_WIF, KC_CURVE_SECP256K1_ZCASH),
+            KC_KEY_PROBLEM_NOT_THIS_FORMAT,
+            "{text}"
+        );
+    }
+    key_out_of_range(&payload(0x80, &[0; 32], Some(1)), KC_KEY_FORM_WIF, KC_CURVE_SECP256K1_ZCASH);
+}
+
+/// The Bitcoin wiki's WIF example: the key, and its WIF uncompressed and
+/// compressed.
+const WIKI_KEY: &str = "0c28fca386c7a227600b2fe50b7cae11ec86d3bf1fbe471be89827e19d72aa1d";
+const WIKI_WIF: &str = "5HueCGU8rMjxEXxiPuD5BDku4MkFqeZyd4dZ1jvhTVqvbTLvyTJ";
+const WIKI_WIF_COMPRESSED: &str = "KwdMAjGmerYanjeui5SHS7JkmpZvVipYvB2LJGU1ZxJwYvP98617";
+
+fn wiki_key() -> [u8; 32] {
+    let mut key = [0u8; 32];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&WIKI_KEY[2 * i..2 * i + 2], 16).unwrap();
+    }
+    key
+}
+
+fn bitcoin_wif(version: u8, key: &[u8], flag: Option<u8>) -> String {
+    let mut p = vec![version];
+    p.extend_from_slice(key);
+    p.extend(flag);
+    check58(&p)
+}
+
+#[test]
+fn bitcoin_keys_open_in_every_form_the_wallets_export() {
+    let _abi = abi();
+    let secret = wiki_key();
+    assert_eq!(bitcoin_wif(0x80, &secret, None), WIKI_WIF, "the encoder agrees with the wiki");
+    assert_eq!(bitcoin_wif(0x80, &secret, Some(1)), WIKI_WIF_COMPRESSED);
+    let public = secp_public_of(&secret);
+    for (text, detail) in [
+        (WIKI_WIF.to_string(), [0, 0, 0, 0]),
+        (WIKI_WIF_COMPRESSED.to_string(), [0, 1, 0, 0]),
+        (format!("p2pkh:{WIKI_WIF_COMPRESSED}"), [0, 1, 1, 1]),
+        (format!("p2wpkh-p2sh:{WIKI_WIF_COMPRESSED}"), [0, 1, 2, 1]),
+        (format!("p2wpkh:{WIKI_WIF_COMPRESSED}"), [0, 1, 3, 1]),
+        (format!("p2pkh:{WIKI_WIF}"), [0, 0, 1, 1]),
+        (bitcoin_wif(0x81, &secret, Some(1)), [0, 1, 3, 2]),
+        (bitcoin_wif(0x82, &secret, Some(1)), [0, 1, 2, 2]),
+    ] {
+        let (key, read) = read_key(&text, KC_KEY_FORM_BITCOIN, KC_CURVE_SECP256K1_BITCOIN).unwrap();
+        assert_eq!(read, detail, "{text}");
+        assert_eq!(public_key(key, "m", KC_PUBLIC_KEY_COMPRESSED).unwrap(), public, "{text}");
+        assert_eq!(sign(key, "m", &[9u8; 32]), Err(KC_ERR_TRANSACTION_ONLY), "a Bitcoin key signs no digest (O37)");
+        assert_eq!(kc_close(key), KC_OK);
+    }
+}
+
+#[test]
+fn bitcoin_refusals_are_the_dart_parser_s_in_its_order() {
+    let _abi = abi();
+    let secret = wiki_key();
+    let compressed = WIKI_WIF_COMPRESSED;
+    let uncompressed = WIKI_WIF;
+    let mut changed = compressed.as_bytes().to_vec();
+    changed[30] = if changed[30] == b'2' { b'3' } else { b'2' };
+    let changed = String::from_utf8(changed).unwrap();
+    let hex = hex_of(&secret);
+    let extended = check58(&[4u8; 78]);
+    let cases: Vec<(String, u8)> = vec![
+        (String::new(), KC_KEY_PROBLEM_NOT_A_KEY),
+        (format!("wpkh({compressed})"), KC_KEY_PROBLEM_UNKNOWN_FORM),
+        ("p2sh:(".to_string(), KC_KEY_PROBLEM_UNKNOWN_FORM),
+        (format!("p2sh:{compressed}"), KC_KEY_PROBLEM_SCRIPT),
+        (format!("p2wsh:{compressed}"), KC_KEY_PROBLEM_SCRIPT),
+        (format!("p2wsh-p2sh:{compressed}"), KC_KEY_PROBLEM_SCRIPT),
+        (format!("P2PKH:{compressed}"), KC_KEY_PROBLEM_UNKNOWN_FORM),
+        (format!("p2tr:{compressed}"), KC_KEY_PROBLEM_UNKNOWN_FORM),
+        (format!(":{compressed}"), KC_KEY_PROBLEM_UNKNOWN_FORM),
+        (hex.clone(), KC_KEY_PROBLEM_BARE_HEX),
+        (format!("0x{hex}"), KC_KEY_PROBLEM_BARE_HEX),
+        (format!("p2pkh:{hex}"), KC_KEY_PROBLEM_BARE_HEX),
+        (format!("0X{hex}"), KC_KEY_PROBLEM_NOT_A_KEY),
+        ("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".to_string(), KC_KEY_PROBLEM_ADDRESS),
+        ("BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4".to_string(), KC_KEY_PROBLEM_ADDRESS),
+        ("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx".to_string(), KC_KEY_PROBLEM_ADDRESS),
+        ("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".to_string(), KC_KEY_PROBLEM_ADDRESS),
+        ("p2wpkh:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4".to_string(), KC_KEY_PROBLEM_ADDRESS),
+        ("S6c56bnXQiBjk9mqSYE7ykVQ7NzrRy".to_string(), KC_KEY_PROBLEM_MINI_KEY),
+        ("1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2".to_string(), KC_KEY_PROBLEM_ADDRESS),
+        (check58(&[0u8; 21]), KC_KEY_PROBLEM_ADDRESS),
+        ("6PRVWUbkzzsbcVac2qwfssoUJAN1Xhrg6bNk8J7Nzm5H7kxEbn2Nh2ZoGg".to_string(), KC_KEY_PROBLEM_ENCRYPTED),
+        (check58(&[[0x01, 0x43].as_slice(), &[7u8; 37]].concat()), KC_KEY_PROBLEM_ENCRYPTED),
+        (check58(&[[0x01, 0x44].as_slice(), &[7u8; 37]].concat()), KC_KEY_PROBLEM_NOT_A_KEY),
+        (extended, KC_KEY_PROBLEM_EXTENDED_KEY),
+        (
+            "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi"
+                .to_string(),
+            KC_KEY_PROBLEM_EXTENDED_KEY,
+        ),
+        (check58(&[0x80; 32]), KC_KEY_PROBLEM_NOT_A_KEY),
+        (check58(&[0x80; 35]), KC_KEY_PROBLEM_NOT_A_KEY),
+        (changed, KC_KEY_PROBLEM_NOT_A_KEY),
+        ("0OIl".to_string(), KC_KEY_PROBLEM_NOT_A_KEY),
+        (bitcoin_wif(0xEF, &secret, Some(1)), KC_KEY_PROBLEM_TEST_NETWORK),
+        (bitcoin_wif(0xEF, &secret, None), KC_KEY_PROBLEM_TEST_NETWORK),
+        (format!("p2pkh:{}", bitcoin_wif(0xEF, &secret, Some(1))), KC_KEY_PROBLEM_TEST_NETWORK),
+        (bitcoin_wif(0xB0, &secret, Some(1)), KC_KEY_PROBLEM_NOT_BITCOIN),
+        (format!("p2wpkh:{}", bitcoin_wif(0x81, &secret, Some(1))), KC_KEY_PROBLEM_NOT_BITCOIN),
+        (bitcoin_wif(0x85, &secret, Some(1)), KC_KEY_PROBLEM_SCRIPT),
+        (bitcoin_wif(0x86, &secret, Some(1)), KC_KEY_PROBLEM_SCRIPT),
+        (bitcoin_wif(0x87, &secret, Some(1)), KC_KEY_PROBLEM_SCRIPT),
+        (bitcoin_wif(0x83, &secret, Some(1)), KC_KEY_PROBLEM_NOT_BITCOIN),
+        (bitcoin_wif(0x80, &secret, Some(0x10)), KC_KEY_PROBLEM_UNKNOWN_FORM),
+        (bitcoin_wif(0x80, &secret, Some(0)), KC_KEY_PROBLEM_UNKNOWN_FORM),
+        (bitcoin_wif(0x81, &secret, None), KC_KEY_PROBLEM_SEGWIT_NEEDS_COMPRESSED),
+        (bitcoin_wif(0x82, &secret, None), KC_KEY_PROBLEM_SEGWIT_NEEDS_COMPRESSED),
+        (format!("p2wpkh:{uncompressed}"), KC_KEY_PROBLEM_SEGWIT_NEEDS_COMPRESSED),
+        (format!("p2wpkh-p2sh:{uncompressed}"), KC_KEY_PROBLEM_SEGWIT_NEEDS_COMPRESSED),
+    ];
+    for (text, problem) in cases {
+        assert_eq!(key_problem(&text, KC_KEY_FORM_BITCOIN, KC_CURVE_SECP256K1_BITCOIN), problem, "{text}");
+    }
+    for key in [[0u8; 32].to_vec(), (0..32).map(|i| u8::from_str_radix(&SECP_ORDER[2 * i..2 * i + 2], 16).unwrap()).collect()] {
+        key_out_of_range(&bitcoin_wif(0x80, &key, Some(1)), KC_KEY_FORM_BITCOIN, KC_CURVE_SECP256K1_BITCOIN);
+        key_out_of_range(&bitcoin_wif(0x80, &key, None), KC_KEY_FORM_BITCOIN, KC_CURVE_SECP256K1_BITCOIN);
+    }
+}
+
+fn seal_key(handle: u64, account: &[u8], cap: usize) -> Result<Vec<u8>, (i32, usize)> {
+    let mut out = vec![0xa5u8; cap];
+    let mut len = usize::MAX;
+    let ptr = if cap == 0 { core::ptr::null_mut() } else { out.as_mut_ptr() };
+    let code = unsafe { kc_seal_key(handle, account.as_ptr(), account.len(), ptr, cap, &mut len) };
+    if code == KC_OK {
+        out.truncate(len);
+        Ok(out)
+    } else {
+        Err((code, len))
+    }
+}
+
+#[test]
+fn a_typed_key_is_sealed_in_the_core_and_opens_from_its_record() {
+    let _abi = abi();
+    let account = [0x5au8; 32];
+    let secret: [u8; 32] = sequence(94, 32).try_into().unwrap();
+    let ed_pair: Vec<u8> = secret.iter().chain(ed_public_of(&secret).iter()).copied().collect();
+    for (text, form, curve) in [
+        (hex_of(&secret), KC_KEY_FORM_HEX, KC_CURVE_SECP256K1_EVM),
+        (format!("0x{}", hex_of(&secret)), KC_KEY_FORM_HEX, KC_CURVE_SECP256K1_TRON),
+        (solana::base58(&ed_pair), KC_KEY_FORM_SOLANA, KC_CURVE_ED25519_SOLANA),
+        (bitcoin_wif(0x80, &secret, Some(1)), KC_KEY_FORM_WIF, KC_CURVE_SECP256K1_ZCASH),
+        (bitcoin_wif(0x80, &secret, None), KC_KEY_FORM_BITCOIN, KC_CURVE_SECP256K1_BITCOIN),
+    ] {
+        let (key, _) = read_key(&text, form, curve).unwrap();
+        let record = seal_key(key, &account, 64).unwrap();
+        assert_eq!(record.len(), KC_SEALED_KEY_LEN);
+        assert_ne!(record, seal_key(key, &account, 64).unwrap(), "a nonce of its own each time");
+        assert!(!record.windows(16).any(|w| secret.windows(16).any(|s| s == w)), "sealed, not copied");
+        assert_eq!(&seal::open(&record, &account).unwrap()[..], &secret[..], "the key itself");
+        let reopened = open_sealed_key(curve, &record, &account).unwrap();
+        if curve == KC_CURVE_ED25519_SOLANA {
+            assert_eq!(ed_public_key(reopened, "m"), ed_public_key(key, "m"));
+        } else {
+            assert_eq!(
+                public_key(reopened, "m", KC_PUBLIC_KEY_COMPRESSED),
+                public_key(key, "m", KC_PUBLIC_KEY_COMPRESSED)
+            );
+        }
+        assert_eq!(open_sealed_key(curve, &record, &[0x5b; 32]), Err(KC_ERR_SEAL));
+        assert_eq!(seal_key(key, &account, 59), Err((KC_ERR_BUFFER, KC_SEALED_KEY_LEN)));
+        assert_eq!(seal_key(key, &account, 0), Err((KC_ERR_BUFFER, KC_SEALED_KEY_LEN)));
+        assert_eq!(seal_key(key, &account[..31], 64), Err((KC_ERR_ARGUMENT, 0)));
+        assert_eq!(kc_close(reopened), KC_OK);
+        assert_eq!(kc_close(key), KC_OK);
+        assert_eq!(seal_key(key, &account, 64), Err((KC_ERR_HANDLE, 0)));
+    }
+    let wallet = open(LEGAL.as_bytes()).unwrap();
+    assert_eq!(seal_key(wallet, &account, 64), Err((KC_ERR_KIND, 0)), "a phrase is kc_seal_phrase's");
+    assert_eq!(kc_close(wallet), KC_OK);
+    let mut len = 0usize;
+    assert_eq!(
+        unsafe { kc_seal_key(1, account.as_ptr(), 32, core::ptr::null_mut(), 0, core::ptr::null_mut()) },
+        KC_ERR_ARGUMENT
+    );
+    assert_eq!(unsafe { kc_seal_key(1, core::ptr::null(), 32, core::ptr::null_mut(), 0, &mut len) }, KC_ERR_ARGUMENT);
+}
+
+#[test]
+fn reading_and_sealing_a_typed_key_leave_neither_key_nor_text_on_the_stack() {
+    let _abi = abi();
+    let account = [0x5au8; 32];
+    let secret: [u8; 32] = sequence(95, 32).try_into().unwrap();
+    let ed_public = ed_public_of(&secret);
+    let ed_pair: Vec<u8> = secret.iter().chain(ed_public.iter()).copied().collect();
+    let expanded = Sha512::digest(secret);
+    let wif_payload: Vec<u8> = [&[0x80u8][..], &secret, &[1]].concat();
+    for (text, form, curve, extra) in [
+        (format!("0x{}", hex_of(&secret)), KC_KEY_FORM_HEX, KC_CURVE_SECP256K1_EVM, vec![]),
+        (
+            solana::base58(&ed_pair),
+            KC_KEY_FORM_SOLANA,
+            KC_CURVE_ED25519_SOLANA,
+            vec![ed_pair.clone(), expanded[..32].to_vec(), expanded[32..].to_vec()],
+        ),
+        (
+            format!("[{}]", ed_pair.iter().map(u8::to_string).collect::<Vec<_>>().join(",")),
+            KC_KEY_FORM_SOLANA,
+            KC_CURVE_ED25519_SOLANA,
+            vec![ed_pair.clone()],
+        ),
+        (check58(&wif_payload), KC_KEY_FORM_WIF, KC_CURVE_SECP256K1_ZCASH, vec![wif_payload.clone()]),
+        (
+            format!("p2wpkh:{}", check58(&wif_payload)),
+            KC_KEY_FORM_BITCOIN,
+            KC_CURVE_SECP256K1_BITCOIN,
+            vec![wif_payload.clone()],
+        ),
+    ] {
+        let mut secrets = vec![secret.to_vec(), text.as_bytes().to_vec()];
+        secrets.extend(extra);
+        let entry = key_entry(&text);
+        scrub::stack();
+        let (key, _) = below(|| open_typed(entry, form, curve).unwrap());
+        assert_eq!(found_below(&secrets), None, "after kc_entry_open_key, {text}");
+        let record = below(|| seal_key(key, &account, 64).unwrap());
+        assert_eq!(found_below(&secrets), None, "after kc_seal_key, {text}");
+        core::hint::black_box(record);
+        below(|| entry_draw(entry, 0, 1, &printable_sheet()).unwrap());
+        assert_eq!(found_below(&secrets), None, "after kc_entry_draw, {text}");
+        assert_eq!(kc_close(key), KC_OK);
+        assert_eq!(kc_entry_close(entry), KC_OK);
+    }
 }
