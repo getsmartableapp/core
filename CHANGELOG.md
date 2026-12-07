@@ -78,6 +78,18 @@ version ([docs/releasing.md](docs/releasing.md#version-numbers)). The ABI is
 - `THIRD_PARTY_NOTICES.md` names the THORChain, Osmosis and Cardano
   transactions the new readings are tested on.
 
+### Security
+
+- The key core moves to `serde_json` 1.0.157 and `curve25519-dalek` 5.1.0,
+  past three RustSec advisories that did not reach its build.
+  RUSTSEC-2026-0649 and RUSTSEC-2026-0650 are in code `serde_json` compiles
+  only with its `raw_value` feature, and the key core builds it with `std`
+  alone. RUSTSEC-2026-0620 is in `curve25519-dalek`'s AVX-512 backend, and
+  the key core builds only the `fiat` backend (`.cargo/config.toml`;
+  `src/lib.rs` refuses any other). Smartable Wallet 3.1.0 (build 26) was
+  built with 1.0.154 and 5.0.0. `curve25519-dalek` 5.1.0's licence is still
+  BSD-3-Clause and names one more holder, The Beneficial AI Foundation.
+
 ## [2.0.1] - 2026-11-17
 
 Exported from Smartable Wallet 3.0.1 (build 24).
