@@ -27,7 +27,7 @@ zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["zeroize", "hazmat"] }
 # The scalar and the base point for Cardano's BIP32-Ed25519 (O17); the same
 # crate `ed25519-dalek` builds, so nothing new enters the tree.
-curve25519-dalek = { version = "=5.0.0", default-features = false, features = ["zeroize"] }
+curve25519-dalek = { version = "=5.1.0", default-features = false, features = ["zeroize"] }
 # HMAC-SHA512 for SLIP-10's ed25519 derivation (`keys::slip10_ed25519`), which
 # the core writes itself (O13); already built for `bip32`'s, like `sha2`.
 hmac = { version = "=0.13.0", default-features = false }
@@ -80,7 +80,7 @@ ripemd = { version = "=0.2.0", default-features = false }
 # holds what was parsed to the app's limits and one spelling per value.
 # From the local registry; it brings `serde_core`, `itoa`, `memchr` and
 # `zmij`.
-serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 # BLAKE2b-256, the hash a Sui signature is over: the core takes it itself of
 # the intent message it read ("the screen shows what the core read", 2f, the
 # owner's decision O60 of 4 November 2026). The version `starknet-crypto`
