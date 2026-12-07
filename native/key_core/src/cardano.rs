@@ -14,6 +14,13 @@
 //! collateral, a validity start. It returns the inputs, the outputs, the fee,
 //! the time to live and the hash.
 //!
+//! **A Maya deposit carries metadata, and only that one** (19 November
+//! 2026): a body with a fifth key, the auxiliary data's hash (7), read beside
+//! the auxiliary data itself, which must hash to it and be exactly a CIP-20
+//! message — `{674: {"msg": [text, …]}}`, one to eight texts of one to 64
+//! printable bytes — the shape Maya read from a real deposit that day. Its
+//! joined text is the memo the reading returns ([`deposit_memo`]).
+//!
 //! **Nothing secret passes through this file**: it reads before any key is
 //! asked, and what it returns is a reading.
 
@@ -69,6 +76,15 @@ const MAX_OUTPUTS: u64 = 16;
 
 /// CBOR's set tag (Conway).
 const SET: u64 = 258;
+
+/// CIP-20's metadata label for a transaction message, which Maya reads a
+/// deposit's memo from when its own label (6676) is absent — and which a
+/// deposit Maya took on 19 November 2026 used (`4164a6bd…01fe`).
+const CIP20_LABEL: u64 = 674;
+
+/// A metadata text is at most 64 bytes; Maya's memo at most 512, so eight.
+const MAX_MEMO_CHUNK: usize = 64;
+const MAX_MEMO_CHUNKS: u64 = 8;
 
 /// Canonical CBOR, as Cardano's body and Filecoin's message are read.
 pub(crate) struct Reader<'a> {
@@ -170,12 +186,45 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// [aux] — a transaction's auxiliary data — read as the one shape a Maya
+/// deposit carries: a metadata map of one label, CIP-20's 674, holding a map
+/// of one key, `msg`, holding one to eight texts of one to 64 bytes, each
+/// byte printable ASCII, canonical and nothing after. Their join is the memo;
+/// anything else is [`Refusal::Transaction`].
+pub(crate) fn deposit_memo(aux: &[u8]) -> Result<String, Refusal> {
+    let mut r = Reader { bytes: aux, at: 0 };
+    if r.map()? != 1 || r.uint()? != CIP20_LABEL || r.map()? != 1 || r.text()? != "msg" {
+        return refused();
+    }
+    let count = r.array()?;
+    if count == 0 || count > MAX_MEMO_CHUNKS {
+        return refused();
+    }
+    let mut memo = String::new();
+    for _ in 0..count {
+        let chunk = r.text()?;
+        if chunk.is_empty()
+            || chunk.len() > MAX_MEMO_CHUNK
+            || !chunk.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        {
+            return refused();
+        }
+        memo.push_str(chunk);
+    }
+    if r.at != aux.len() {
+        return refused();
+    }
+    Ok(memo)
+}
+
 /// [body] — a transaction body's CBOR, whose BLAKE2b-256 a Cardano witness
 /// signs — read for a review screen, with that hash; or
-/// [`Refusal::Transaction`] for one this wallet never signs.
-pub(crate) fn reading(body: &[u8]) -> Result<(Value, [u8; 32]), Refusal> {
+/// [`Refusal::Transaction`] for one this wallet never signs. With [aux], a
+/// deposit's: the body carries the auxiliary data's hash (key 7), [aux] must
+/// hash to it and read as [`deposit_memo`], and the reading carries `memo`.
+pub(crate) fn reading(body: &[u8], aux: Option<&[u8]>) -> Result<(Value, [u8; 32]), Refusal> {
     let mut r = Reader { bytes: body, at: 0 };
-    if r.map()? != 4 {
+    if r.map()? != if aux.is_some() { 5 } else { 4 } {
         return refused();
     }
     r.key(0)?;
@@ -232,6 +281,20 @@ pub(crate) fn reading(body: &[u8]) -> Result<(Value, [u8; 32]), Refusal> {
     let fee = r.uint()?;
     r.key(3)?;
     let ttl = r.uint()?;
+    // The auxiliary data's hash, which the witnesses' signature commits to
+    // with the rest of the body; the data itself travels beside the body.
+    let memo = match aux {
+        Some(aux) => {
+            r.key(7)?;
+            let committed = r.bytes()?;
+            let actual: [u8; 32] = Blake2b256::digest(aux).into();
+            if committed != actual {
+                return refused();
+            }
+            Some(deposit_memo(aux)?)
+        }
+        None => None,
+    };
     if r.at != body.len() {
         return refused();
     }
@@ -241,6 +304,9 @@ pub(crate) fn reading(body: &[u8]) -> Result<(Value, [u8; 32]), Refusal> {
     read.insert("outputs".into(), Value::from(outputs));
     read.insert("fee".into(), Value::from(fee.to_string()));
     read.insert("ttl".into(), Value::from(ttl.to_string()));
+    if let Some(memo) = memo {
+        read.insert("memo".into(), Value::from(memo));
+    }
     read.insert("hash".into(), Value::from(format!("0x{}", hex(&hash))));
     Ok((Value::Object(read), hash))
 }

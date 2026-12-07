@@ -419,3 +419,21 @@ class VaultRecordUnreadable implements Exception {
       'The stored wallet record could not be read. Do not create a new '
       'wallet over it — restore from a backup instead.';
 }
+
+/// A wallet is already stored on this device, and this save was not one that
+/// replaces it — refused before anything was written.
+///
+/// **Found 5 December 2026** (docs/MEMORY_RESIDUE.md#tenth): after an import
+/// from the welcome screen, Back on Home returned to that screen, and creating
+/// or importing there wrote the new wallet as the device's only one — the
+/// stored wallet's vault list and its imported accounts' key replaced. A
+/// second wallet is added from Wallets and accounts; the one save that
+/// replaces is the forgot-password restore, which says so before it starts.
+class WalletAlreadyOnDevice implements Exception {
+  const WalletAlreadyOnDevice();
+
+  @override
+  String toString() =>
+      'A wallet is already on this device, and it was not replaced. Nothing '
+      'was saved.';
+}

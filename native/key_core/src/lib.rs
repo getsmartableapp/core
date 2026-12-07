@@ -53,10 +53,12 @@ mod calldata;
 mod cardano;
 mod cosmos;
 mod eip712;
+mod entry;
 mod evm;
 mod filecoin;
 mod icp;
 mod kaspa;
+mod key_text;
 mod keys;
 mod multiversx;
 mod near;
@@ -73,6 +75,7 @@ mod sui;
 mod tezos;
 mod ton;
 mod tron;
+mod words;
 mod xrpl;
 mod zcash;
 #[cfg(test)]
@@ -94,7 +97,7 @@ use zeroize::Zeroizing;
 /// Bumped whenever a function, an argument or a code below changes meaning; the
 /// Dart binding refuses a library whose number is not the one it was written
 /// against.
-pub const KC_ABI_VERSION: u32 = 41;
+pub const KC_ABI_VERSION: u32 = 51;
 
 pub const KC_OK: i32 = 0;
 /// A null pointer, or a buffer whose length is not the one the call writes.
@@ -138,7 +141,7 @@ pub const KC_ERR_TRANSACTION: i32 = 11;
 /// [`KC_CURVE_SECP256K1_TRON`] — signs only the SHA-256 of a transaction
 /// [`kc_tron_read_transaction`] read, through [`kc_secp256k1_sign_digest`]
 /// (O58): no low-R or Schnorr digest, no EVM message; a Cosmos zone's key —
-/// a phrase's at `m/44'/118'` or `m/44'/459'`, or a key opened as
+/// a phrase's at `m/44'/118'`, `m/44'/459'` or `m/44'/931'`, or a key opened as
 /// [`KC_CURVE_SECP256K1_COSMOS`] — the same, of a `SignDoc`
 /// [`kc_cosmos_read_sign_doc`] read (O58). An XRP Ledger key — a
 /// phrase's key at `m/44'/144'`, or a key opened as
@@ -171,7 +174,8 @@ pub const KC_ERR_BUFFER: i32 = 14;
 /// (O54). For [`kc_bitcoin_sign_transaction`], a request no unused reading of
 /// [`kc_bitcoin_read_transaction`] was of, byte for byte (2f-3). For
 /// [`kc_ed25519_sign`] by a Solana key, a message no unused reading of
-/// [`kc_solana_read_message`] was of (O58). For [`kc_secp256k1_sign_digest`]
+/// [`kc_solana_read_message`] was of (O58). For
+/// [`kc_secp256k1_sign_digest`]
 /// by a TRON key, a digest that is not the SHA-256 of a transaction an unused
 /// reading of [`kc_tron_read_transaction`] was of (O58). For
 /// [`kc_xrpl_sign_transaction`], a payment no unused reading of
@@ -211,6 +215,10 @@ pub const KC_ERR_SHARE_ALTERED: i32 = 17;
 /// For [`kc_slip39_restore`], shares that do not give a wallet back: too few,
 /// none of a set, or a set that does not recombine to a phrase's entropy.
 pub const KC_ERR_SHARE: i32 = 18;
+/// For [`kc_entry_open_key`], a key entry's text that is not a key in the
+/// form asked for (8c-3); the first byte of its detail says why — one of the
+/// `KC_KEY_PROBLEM_` codes.
+pub const KC_ERR_KEY_TEXT: i32 = 19;
 
 /// [`kc_open_key`]'s curves.
 pub const KC_CURVE_SECP256K1: i32 = 0;
@@ -298,6 +306,7 @@ pub(crate) enum Refusal {
     SharePassword,
     ShareAltered,
     Share,
+    KeyText,
 }
 
 impl Refusal {
@@ -321,6 +330,7 @@ impl Refusal {
             Refusal::SharePassword => KC_ERR_SHARE_PASSWORD,
             Refusal::ShareAltered => KC_ERR_SHARE_ALTERED,
             Refusal::Share => KC_ERR_SHARE,
+            Refusal::KeyText => KC_ERR_KEY_TEXT,
         }
     }
 }
@@ -435,7 +445,8 @@ fn shown_bitcoin() -> MutexGuard<'static, VecDeque<[u8; 32]>> {
 }
 
 /// The SHA-256 of every Solana message [`kc_solana_read_message`] gave a
-/// screen the reading of and no signature has used, oldest first (O58): what
+/// screen the reading of and no
+/// signature has used, oldest first (O58): what
 /// [`kc_ed25519_sign`] holds a Solana key's signature to — exactly, and once.
 static SHOWN_SOLANA: Mutex<VecDeque<[u8; 32]>> = Mutex::new(VecDeque::new());
 
@@ -1063,7 +1074,7 @@ type Readings = fn() -> MutexGuard<'static, VecDeque<[u8; 32]>>;
 /// is a key that signs a digest only of what the core read for a screen (O58):
 /// a TRON key's — a phrase's at `m/44'/195'`, or one opened as
 /// [`KC_CURVE_SECP256K1_TRON`] — or a Cosmos zone's, a phrase's at
-/// `m/44'/118'` or `m/44'/459'` or one opened as
+/// `m/44'/118'`, `m/44'/459'` or `m/44'/931'` or one opened as
 /// [`KC_CURVE_SECP256K1_COSMOS`]. None for any other key.
 /// Decided inside the same hold of the session's lock as the signature, as
 /// [`ed25519_gate_of`] is.
@@ -1246,6 +1257,820 @@ unsafe fn issue_phrase(seed: &[u8; 64], entropy: keys::Entropy, out_handle: *mut
     unsafe { out_handle.write_unaligned(handle) };
 }
 
+/// Makes a new phrase of [words] words — 12 or 24 — and writes the handle of
+/// a session open on it to [out_handle]: a wallet created on this phone
+/// (the owner, 30 November 2026: "Rust where it is needed").
+///
+/// **The phrase is made here and never handed back.** Its entropy — 16 or 32
+/// bytes — comes from the operating system (`getrandom`, as a split backup's
+/// coefficients and every seal's nonce do), the seed is computed from it as
+/// [`kc_open`] computes one, and the session keeps the two as every phrase's
+/// session does. The words are written nowhere: the wallet is saved by
+/// [`kc_seal_phrase`], which spells them only inside its record, and shown,
+/// when the person asks, from that record. Any other count is
+/// [`KC_ERR_ARGUMENT`]; an operating system that gives no random bytes is
+/// [`KC_ERR_INTERNAL`], and no session is opened. As with [`kc_open`],
+/// [out_handle] is set to 0 before anything else.
+///
+/// # Safety
+/// [out_handle] must point to a writable `u64`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kc_generate_phrase(words: u32, out_handle: *mut u64) -> i32 {
+    if out_handle.is_null() {
+        return KC_ERR_ARGUMENT;
+    }
+    unsafe { out_handle.write_unaligned(0) };
+    guarded(|| {
+        let length = match words {
+            12 => 16,
+            24 => 32,
+            _ => return Err(Refusal::Argument),
+        };
+        let mut entropy = Zeroizing::new([0u8; 32]);
+        keys::fill_random(&mut entropy[..length])?;
+        let (seed, kept) = keys::entropy_secrets(&entropy[..length])?;
+        drop(entropy);
+        unsafe { issue_phrase(&seed, kept, out_handle) };
+        Ok(())
+    })
+}
+
+/// The number of words of the phrase [handle] was opened on — 12 or 24 —
+/// written to [out_count] (step 2 of the owner's plan of 30 November 2026, ABI
+/// 46). A one-key session is [`KC_ERR_KIND`]. [out_count] is 0 on a refusal.
+///
+/// # Safety
+/// [out_count] must point to a writable byte.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kc_phrase_word_count(handle: u64, out_count: *mut u8) -> i32 {
+    if out_count.is_null() {
+        return KC_ERR_ARGUMENT;
+    }
+    unsafe { out_count.write(0) };
+    guarded(|| {
+        let entropy = phrase_entropy(handle)?;
+        let indices = words::word_indices(&entropy)?;
+        unsafe { out_count.write(indices.len() as u8) };
+        Ok(())
+    })
+}
+
+/// Draws word [index] (from 0) of the phrase [handle] was opened on into [out]
+/// as an RGBA picture — **the word never leaves as text** (step 2, ABI 46).
+///
+/// [sheet] is the twenty-six lowercase letters `a` to `z`, in order, each a
+/// cell of [cell_w] × [cell_h] coverage bytes (row by row), drawn by the
+/// caller in its own font: public. The picture is eight cells wide — the
+/// longest word on the list — and one high, left-aligned, in [rgba]
+/// (`0xRRGGBBAA`, not premultiplied), every pixel outside a glyph transparent;
+/// [out_len] must be `8 × cell_w × cell_h × 4`. Cells of 1 to 256 pixels a
+/// side; a sheet of another length, another buffer, or an index past the
+/// phrase is [`KC_ERR_ARGUMENT`]; a one-key session [`KC_ERR_KIND`]. The
+/// picture is the caller's to erase once shown.
+///
+/// # Safety
+/// [sheet] must point to `sheet_len` readable bytes and [out] to `out_len`
+/// writable ones.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn kc_phrase_draw_word(
+    handle: u64,
+    index: u8,
+    sheet: *const u8,
+    sheet_len: usize,
+    cell_w: u16,
+    cell_h: u16,
+    rgba: u32,
+    out: *mut u8,
+    out_len: usize,
+) -> i32 {
+    guarded(|| {
+        let sheet = words::Sheet::new(unsafe { input(sheet, sheet_len) }?, cell_w, cell_h)?;
+        check_out(out, out_len, sheet.picture_len())?;
+        let entropy = phrase_entropy(handle)?;
+        let indices = words::word_indices(&entropy)?;
+        drop(entropy);
+        let word = words::word(*indices.get(usize::from(index)).ok_or(Refusal::Argument)?);
+        let target = unsafe { core::slice::from_raw_parts_mut(out, out_len) };
+        sheet.draw(word, rgba, target)
+    })
+}
+
+/// Writes word [index] of the phrase [handle] was opened on to [out] as ASCII
+/// and its length to [out_len] — **the one door that spells a word**, for a
+/// screen reader, which cannot read [`kc_phrase_draw_word`]'s picture (the
+/// owner's decision of 30 November 2026: text when TalkBack or VoiceOver is
+/// on, with a word that says so). [out_cap] below the word's length is
+/// [`KC_ERR_BUFFER`] with the length written; an index past the phrase
+/// [`KC_ERR_ARGUMENT`]; a one-key session [`KC_ERR_KIND`].
+///
+/// # Safety
+/// [out] must point to `out_cap` writable bytes (or be null with `out_cap` 0)
+/// and [out_len] to a writable `usize`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kc_phrase_word_text(
+    handle: u64,
+    index: u8,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if out_len.is_null() {
+        return KC_ERR_ARGUMENT;
+    }
+    unsafe { out_len.write_unaligned(0) };
+    guarded(|| {
+        let entropy = phrase_entropy(handle)?;
+        let indices = words::word_indices(&entropy)?;
+        drop(entropy);
+        let word = words::word(*indices.get(usize::from(index)).ok_or(Refusal::Argument)?);
+        unsafe { out_len.write_unaligned(word.len()) };
+        if out.is_null() || out_cap < word.len() {
+            return Err(Refusal::Buffer);
+        }
+        unsafe { write_out(out, word.as_bytes()) };
+        Ok(())
+    })
+}
+
+/// A quiz on the phrase [handle] was opened on, its number written to
+/// [out_quiz] (step 2, ABI 46): three distinct positions and, for each, the
+/// word there among three decoys from the BIP-39 list that are nowhere in the
+/// phrase, shuffled — all from the operating system's random bytes. **The
+/// caller never learns which option is right**: it draws them
+/// ([`kc_quiz_draw_option`]) and hands back the picks ([`kc_quiz_check`]). A
+/// quiz outlives its session until [`kc_quiz_close`] or [`kc_close_all`].
+///
+/// # Safety
+/// [out_quiz] must point to a writable `u64`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kc_quiz_new(handle: u64, out_quiz: *mut u64) -> i32 {
+    if out_quiz.is_null() {
+        return KC_ERR_ARGUMENT;
+    }
+    unsafe { out_quiz.write_unaligned(0) };
+    guarded(|| {
+        let entropy = phrase_entropy(handle)?;
+        let indices = words::word_indices(&entropy)?;
+        drop(entropy);
+        let quiz = words::Quiz::new(&indices)?;
+        unsafe { out_quiz.write_unaligned(words::keep(quiz)) };
+        Ok(())
+    })
+}
+
+/// The position (from 0) quiz [quiz]'s question [question] asks about —
+/// public: the screen says "word 5".
+///
+/// # Safety
+/// [out_position] must point to a writable byte.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kc_quiz_position(quiz: u64, question: u8, out_position: *mut u8) -> i32 {
+    if out_position.is_null() {
+        return KC_ERR_ARGUMENT;
+    }
+    unsafe { out_position.write(0) };
+    guarded(|| {
+        let position = words::with_quiz(quiz, |q| q.position(question))?;
+        unsafe { out_position.write(position) };
+        Ok(())
+    })
+}
+
+/// Draws option [option] of question [question] of [quiz] into [out], as
+/// [`kc_phrase_draw_word`] draws a word.
+///
+/// # Safety
+/// As [`kc_phrase_draw_word`].
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn kc_quiz_draw_option(
+    quiz: u64,
+    question: u8,
+    option: u8,
+    sheet: *const u8,
+    sheet_len: usize,
+    cell_w: u16,
+    cell_h: u16,
+    rgba: u32,
+    out: *mut u8,
+    out_len: usize,
+) -> i32 {
+    guarded(|| {
+        let sheet = words::Sheet::new(unsafe { input(sheet, sheet_len) }?, cell_w, cell_h)?;
+        check_out(out, out_len, sheet.picture_len())?;
+        let index = words::with_quiz(quiz, |q| q.option(question, option))?;
+        let target = unsafe { core::slice::from_raw_parts_mut(out, out_len) };
+        sheet.draw(words::word(index), rgba, target)
+    })
+}
+
+/// Writes 1 to [out_correct] when every one of [picks] — one option number per
+/// question, three — is the right one, else 0. Nothing says which was wrong.
+///
+/// # Safety
+/// [picks] must point to `picks_len` readable bytes and [out_correct] to a
+/// writable byte.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kc_quiz_check(
+    quiz: u64,
+    picks: *const u8,
+    picks_len: usize,
+    out_correct: *mut u8,
+) -> i32 {
+    if out_correct.is_null() {
+        return KC_ERR_ARGUMENT;
+    }
+    unsafe { out_correct.write(0) };
+    guarded(|| {
+        let picks = unsafe { input(picks, picks_len) }?;
+        let correct = words::with_quiz(quiz, |q| q.check(picks))?;
+        unsafe { out_correct.write(u8::from(correct)) };
+        Ok(())
+    })
+}
+
+/// Closes [quiz], erasing it. An unknown or closed one is [`KC_ERR_HANDLE`].
+#[unsafe(no_mangle)]
+pub extern "C" fn kc_quiz_close(quiz: u64) -> i32 {
+    guarded(|| words::quizzes().remove(&quiz).map(drop).ok_or(Refusal::Handle))
+}
+
+/// Writes how many words split backup paper share [paper] has — 20 or 33 —
+/// to [out_count] (step 2b, ABI 47). [paper] is the number
+/// [`kc_slip39_backup`] gave for it; an unknown or closed one is
+/// [`KC_ERR_HANDLE`].
+///
+/// # Safety
+/// [out_count] must point to a writable byte.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kc_paper_word_count(paper: u64, out_count: *mut u8) -> i32 {
+    if out_count.is_null() {
+        return KC_ERR_ARGUMENT;
+    }
+    unsafe { out_count.write(0) };
+    guarded(|| {
+        let count = words::with_paper(paper, |p| u8::try_from(p.count()).map_err(|_| Refusal::Internal))?;
+        unsafe { out_count.write(count) };
+        Ok(())
+    })
+}
+
+/// Draws word [index] (from 0) of paper share [paper] into [out], as
+/// [`kc_phrase_draw_word`] draws a phrase's word — **the share never leaves as
+/// text** (step 2b, ABI 47). SLIP-39's words are four to eight letters, so
+/// the same eight-cell picture holds every one.
+///
+/// # Safety
+/// As [`kc_phrase_draw_word`].
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn kc_paper_draw_word(
+    paper: u64,
+    index: u8,
+    sheet: *const u8,
+    sheet_len: usize,
+    cell_w: u16,
+    cell_h: u16,
+    rgba: u32,
+    out: *mut u8,
+    out_len: usize,
+) -> i32 {
+    guarded(|| {
+        let sheet = words::Sheet::new(unsafe { input(sheet, sheet_len) }?, cell_w, cell_h)?;
+        check_out(out, out_len, sheet.picture_len())?;
+        let target = unsafe { core::slice::from_raw_parts_mut(out, out_len) };
+        words::with_paper(paper, |p| sheet.draw(p.word(index)?, rgba, target))
+    })
+}
+
+/// Writes word [index] of paper share [paper] to [out] as ASCII and its
+/// length to [out_len] — for a screen reader only, as
+/// [`kc_phrase_word_text`] is for a phrase. [out_cap] below the word's length
+/// is [`KC_ERR_BUFFER`] with the length written; an index past the share
+/// [`KC_ERR_ARGUMENT`].
+///
+/// # Safety
+/// As [`kc_phrase_word_text`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kc_paper_word_text(
+    paper: u64,
+    index: u8,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if out_len.is_null() {
+        return KC_ERR_ARGUMENT;
+    }
+    unsafe { out_len.write_unaligned(0) };
+    guarded(|| {
+        words::with_paper(paper, |p| {
+            let word = p.word(index)?;
+            unsafe { out_len.write_unaligned(word.len()) };
+            if out.is_null() || out_cap < word.len() {
+                return Err(Refusal::Buffer);
+            }
+            unsafe { write_out(out, word.as_bytes()) };
+            Ok(())
+        })
+    })
+}
+
+/// Compares [text] (UTF-8) with paper share [paper], writing 1 to [out_found]
+/// or 0 (step 2b, ABI 47). [within] 0 asks whether [text] **is** the share —
+/// a person typing it back from paper; 1 whether it **holds** it anywhere — a
+/// clipboard, before it is cleared. Both fold case and spacing and keep order
+/// and spelling (the type-back's rule); the whole share is compared, in
+/// constant time for a given length, and nothing says which word differs.
+/// [within] other than 0 or 1, or [text] that is not UTF-8, is
+/// [`KC_ERR_ARGUMENT`].
+///
+/// # Safety
+/// [text] must point to `text_len` readable bytes (or be null with
+/// `text_len` 0) and [out_found] to a writable byte.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kc_paper_compare(
+    paper: u64,
+    text: *const u8,
+    text_len: usize,
+    within: u8,
+    out_found: *mut u8,
+) -> i32 {
+    if out_found.is_null() {
+        return KC_ERR_ARGUMENT;
+    }
+    unsafe { out_found.write(0) };
+    guarded(|| {
+        let text = if text_len == 0 { &[][..] } else { unsafe { input(text, text_len) }? };
+        let text = core::str::from_utf8(text).map_err(|_| Refusal::Argument)?;
+        let found = match within {
+            0 => words::with_paper(paper, |p| Ok(p.matches(text)))?,
+            1 => words::with_paper(paper, |p| Ok(p.found_in(text)))?,
+            _ => return Err(Refusal::Argument),
+        };
+        unsafe { out_found.write(u8::from(found)) };
+        Ok(())
+    })
+}
+
+/// Compares what SLIP-39 entry [entry] holds with paper share [paper],
+/// writing 1 to [out_found] or 0 (8c-2, ABI 49): [`kc_paper_compare`]'s
+/// "is it the share", with the words typed back on the app's own keyboard
+/// and kept here — **neither side crosses the ABI**. The entry is left as it
+/// is. A phrase's entry is [`KC_ERR_KIND`]; an unknown or closed entry or
+/// paper share, [`KC_ERR_HANDLE`].
+///
+/// # Safety
+/// [out_found] must point to a writable byte.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kc_paper_compare_entry(paper: u64, entry: u64, out_found: *mut u8) -> i32 {
+    if out_found.is_null() {
+        return KC_ERR_ARGUMENT;
+    }
+    unsafe { out_found.write(0) };
+    guarded(|| {
+        // Copied out first: the two tables' locks are never held together.
+        let typed = entry::words_of(entry, entry::List::Slip39)?;
+        let found = words::with_paper(paper, |p| Ok(p.matches(&typed)))?;
+        unsafe { out_found.write(u8::from(found)) };
+        Ok(())
+    })
+}
+
+/// Closes paper share [paper], erasing its words. An unknown or closed one is
+/// [`KC_ERR_HANDLE`].
+#[unsafe(no_mangle)]
+pub extern "C" fn kc_paper_close(paper: u64) -> i32 {
+    guarded(|| words::papers().remove(&paper).map(drop).ok_or(Refusal::Handle))
+}
+
+/// Opens an entry for what a person types from list [list] — 1 BIP-39 (a
+/// recovery phrase), 2 SLIP-39 (a split backup's share), 3 none: a private
+/// key's text (8c-3, ABI 50) — and writes its number to [out_entry] (step 3,
+/// ABI 48). **What is typed stays here**: the app's keyboard sends keys
+/// ([`kc_entry_key`]) or a paste ([`kc_entry_paste`]), and gets back counts,
+/// states and pictures, never the words as text but through
+/// [`kc_entry_text`], for a screen reader. An entry outlives nothing:
+/// [`kc_entry_close`] or the lock ([`kc_close_all`]) erases it. Another
+/// [list] is [`KC_ERR_ARGUMENT`].
+///
+/// # Safety
+/// [out_entry] must point to a writable `u64`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kc_entry_new(list: u8, out_entry: *mut u64) -> i32 {
+    if out_entry.is_null() {
+        return KC_ERR_ARGUMENT;
+    }
+    unsafe { out_entry.write_unaligned(0) };
+    guarded(|| {
+        let list = entry::List::from_code(list)?;
+        let id = entry::keep_entry(entry::Entry::new(list));
+        unsafe { out_entry.write_unaligned(id) };
+        Ok(())
+    })
+}
+
+/// Adds one key to entry [entry]: a letter `a`–`z`, a space (finishes the
+/// word being typed; nothing when there is none), or 8, backspace (takes back
+/// a letter, or the space after the last word). A ninth letter in a word, a
+/// word past the list's most (24 for a phrase, 33 for a share) or any other
+/// byte is [`KC_ERR_ARGUMENT`] and changes nothing.
+///
+/// A key entry takes any printable ASCII character but the space, `!` to
+/// `~`, and backspace; a character past 320 is [`KC_ERR_ARGUMENT`] and
+/// changes nothing, and a space changes nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn kc_entry_key(entry: u64, key: u8) -> i32 {
+    guarded(|| entry::with_entry_mut(entry, |e| e.key(key)))
+}
+
+/// Replaces what entry [entry] holds with [text] (UTF-8), pasted: ASCII
+/// letters lowercased, white space and the en dash read as one space between
+/// words. Anything else in [text] — a digit, a mark, a letter outside ASCII —
+/// or a word or a count past the entry's limits is [`KC_ERR_ARGUMENT`], and
+/// the entry is as it was. The caller's copy of [text] is the caller's to
+/// let go of.
+///
+/// A key entry takes printable ASCII as it is and drops white space and the
+/// byte-order mark wherever they are; anything else, or more than 320
+/// characters, is [`KC_ERR_ARGUMENT`], and the entry is as it was.
+///
+/// # Safety
+/// [text] must point to `text_len` readable bytes (or be null with
+/// `text_len` 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kc_entry_paste(entry: u64, text: *const u8, text_len: usize) -> i32 {
+    guarded(|| {
+        let text = if text_len == 0 { &[][..] } else { unsafe { input(text, text_len) }? };
+        entry::with_entry_mut(entry, |e| e.paste(text))
+    })
+}
+
+/// Erases what entry [entry] holds; the entry stays open, empty.
+#[unsafe(no_mangle)]
+pub extern "C" fn kc_entry_clear(entry: u64) -> i32 {
+    guarded(|| {
+        entry::with_entry_mut(entry, |e| {
+            e.clear();
+            Ok(())
+        })
+    })
+}
+
+/// Writes how many words entry [entry] holds, the one being typed among
+/// them, to [out_count], and to [out_suggestions] how many of the list's
+/// words begin as the one being typed does, at most four (none until a
+/// letter is typed, or when the last word is finished). A key entry's
+/// "words" are its text eight characters at a time, the last perhaps
+/// shorter, and it has no suggestions.
+///
+/// # Safety
+/// [out_count] and [out_suggestions] must point to writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kc_entry_counts(entry: u64, out_count: *mut u8, out_suggestions: *mut u8) -> i32 {
+    if out_count.is_null() || out_suggestions.is_null() {
+        return KC_ERR_ARGUMENT;
+    }
+    unsafe {
+        out_count.write(0);
+        out_suggestions.write(0);
+    }
+    guarded(|| {
+        let (count, suggestions) = entry::with_entry(entry, |e| {
+            Ok((
+                u8::try_from(e.count()).map_err(|_| Refusal::Internal)?,
+                e.suggestions().len() as u8,
+            ))
+        })?;
+        unsafe {
+            out_count.write(count);
+            out_suggestions.write(suggestions);
+        }
+        Ok(())
+    })
+}
+
+/// Writes what word [index] (from 0) of entry [entry] is to [out_state]: 1
+/// on the list; 2 not on it — finished, or being typed and no word on the
+/// list begins so; 0 being typed, and some word on the list begins so. A
+/// position is not part of the phrase: the screen marks it, and a refusal
+/// names it. An index past the words is [`KC_ERR_ARGUMENT`].
+///
+/// # Safety
+/// [out_state] must point to a writable byte.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kc_entry_word_state(entry: u64, index: u8, out_state: *mut u8) -> i32 {
+    if out_state.is_null() {
+        return KC_ERR_ARGUMENT;
+    }
+    unsafe { out_state.write(0) };
+    guarded(|| {
+        let state = entry::with_entry(entry, |e| e.word_state(index))?;
+        unsafe { out_state.write(state) };
+        Ok(())
+    })
+}
+
+/// The word [which] and [index] name in entry [e]: [which] 0 a word typed, 1
+/// a suggestion for the word being typed.
+fn entry_word(e: &entry::Entry, which: u8, index: u8) -> Result<&str, Refusal> {
+    match which {
+        0 => e.word(index),
+        1 => e.suggestion(index),
+        _ => Err(Refusal::Argument),
+    }
+}
+
+/// Draws a word of entry [entry] into [out], as [`kc_phrase_draw_word`]
+/// draws a phrase's: [which] 0 word [index] as typed — on the list or not,
+/// whole or begun; 1 suggestion [index] for the word being typed. Every word
+/// either list holds, and every word an entry takes, fits the eight cells.
+///
+/// **A key entry's sheet is another** (8c-3): glyphs for the 94 printable
+/// characters `!` to `~`, in that order, where a word entry's has the 26
+/// lowercase letters; a sheet of the other size is [`KC_ERR_ARGUMENT`].
+/// Word [index] of a key is its characters `8 × index` on, at most eight.
+///
+/// # Safety
+/// As [`kc_phrase_draw_word`].
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn kc_entry_draw(
+    entry: u64,
+    which: u8,
+    index: u8,
+    sheet: *const u8,
+    sheet_len: usize,
+    cell_w: u16,
+    cell_h: u16,
+    rgba: u32,
+    out: *mut u8,
+    out_len: usize,
+) -> i32 {
+    guarded(|| {
+        let glyphs = unsafe { input(sheet, sheet_len) }?;
+        entry::with_entry(entry, |e| {
+            let sheet = words::Sheet::of(e.list().alphabet(), glyphs, cell_w, cell_h)?;
+            check_out(out, out_len, sheet.picture_len())?;
+            let target = unsafe { core::slice::from_raw_parts_mut(out, out_len) };
+            sheet.draw(entry_word(e, which, index)?, rgba, target)
+        })
+    })
+}
+
+/// Writes how many bytes entry [entry] holds to [out_length] (8c-3, ABI 50):
+/// for a key entry, its characters — what the screen shows as dots, and
+/// counts for a screen reader. The same for a word entry, spaces included.
+///
+/// # Safety
+/// [out_length] must point to a writable `u16`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kc_entry_length(entry: u64, out_length: *mut u16) -> i32 {
+    if out_length.is_null() {
+        return KC_ERR_ARGUMENT;
+    }
+    unsafe { out_length.write_unaligned(0) };
+    guarded(|| {
+        let length = entry::with_entry(entry, |e| {
+            u16::try_from(e.len()).map_err(|_| Refusal::Internal)
+        })?;
+        unsafe { out_length.write_unaligned(length) };
+        Ok(())
+    })
+}
+
+/// Writes a word of entry [entry], named as [`kc_entry_draw`] names it, to
+/// [out] as ASCII and its length to [out_len] — **for a screen reader only**,
+/// as [`kc_phrase_word_text`] is. [out_cap] below the word's length is
+/// [`KC_ERR_BUFFER`] with the length written.
+///
+/// # Safety
+/// As [`kc_phrase_word_text`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kc_entry_text(
+    entry: u64,
+    which: u8,
+    index: u8,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if out_len.is_null() {
+        return KC_ERR_ARGUMENT;
+    }
+    unsafe { out_len.write_unaligned(0) };
+    guarded(|| {
+        entry::with_entry(entry, |e| {
+            let word = entry_word(e, which, index)?;
+            unsafe { out_len.write_unaligned(word.len()) };
+            if out.is_null() || out_cap < word.len() {
+                return Err(Refusal::Buffer);
+            }
+            unsafe { write_out(out, word.as_bytes()) };
+            Ok(())
+        })
+    })
+}
+
+/// Puts suggestion [index] in place of the word being typed in entry
+/// [entry], and finishes it. An index past the suggestions is
+/// [`KC_ERR_ARGUMENT`].
+#[unsafe(no_mangle)]
+pub extern "C" fn kc_entry_take_suggestion(entry: u64, index: u8) -> i32 {
+    guarded(|| entry::with_entry_mut(entry, |e| e.take_suggestion(index)))
+}
+
+/// Opens a session on the recovery phrase entry [entry] holds and writes its
+/// handle to [out_handle], as [`kc_open`] does for a phrase passed as text —
+/// **without the phrase crossing the ABI**. The entry is left as it is, for
+/// the caller to close. Words that are not a phrase — a count other than 12,
+/// 15, 18, 21 or 24, a word not on the list, a checksum that fails — are
+/// [`KC_ERR_PHRASE`] (the caller reads which from [`kc_entry_counts`] and
+/// [`kc_entry_word_state`]); a share's entry is [`KC_ERR_KIND`].
+///
+/// # Safety
+/// [out_handle] must point to a writable `u64`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kc_entry_open(entry: u64, out_handle: *mut u64) -> i32 {
+    if out_handle.is_null() {
+        return KC_ERR_ARGUMENT;
+    }
+    unsafe { out_handle.write_unaligned(0) };
+    guarded(|| {
+        let (seed, entropy) = entry::with_entry(entry, |e| {
+            if e.list() != entry::List::Bip39 {
+                return Err(Refusal::Kind);
+            }
+            keys::phrase_secrets(e.words().as_bytes())
+        })?;
+        unsafe { issue_phrase(&seed, entropy, out_handle) };
+        Ok(())
+    })
+}
+
+/// How many bytes [`kc_entry_share`] writes.
+pub const KC_SHARE_FIELDS: usize = 9;
+
+/// Reads the share SLIP-39 entry [entry] holds and writes its fields — **not
+/// its value** — to [out] (8c-2, ABI 49): the identifier's two bytes, high
+/// first; extendable (0 or 1); the iteration exponent; the group's index,
+/// threshold and count; the member's index and threshold — what a stored
+/// share's labels say in plain text already, and what a restore screen
+/// matches a typed share against them by. The words are read as
+/// `decode_share` reads them: checksum and padding first. Words that are not
+/// a share are [`KC_ERR_SHARE`] (the caller reads which words are off the
+/// list, and how many there are, from [`kc_entry_counts`] and
+/// [`kc_entry_word_state`]); a phrase's entry is [`KC_ERR_KIND`]; [out]
+/// shorter than [`KC_SHARE_FIELDS`] is [`KC_ERR_ARGUMENT`]. The entry is left
+/// as it is; [out] is zeroed first.
+///
+/// # Safety
+/// [out] must point to `out_len` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kc_entry_share(entry: u64, out: *mut u8, out_len: usize) -> i32 {
+    if out.is_null() || out_len < KC_SHARE_FIELDS {
+        return KC_ERR_ARGUMENT;
+    }
+    unsafe { write_out(out, &[0u8; KC_SHARE_FIELDS]) };
+    guarded(|| {
+        let fields = entry::with_entry(entry, |e| {
+            if e.list() != entry::List::Slip39 {
+                return Err(Refusal::Kind);
+            }
+            let share = slip39::decode_share(e.words()).map_err(|_| Refusal::Share)?;
+            let [high, low] = share.identifier.to_be_bytes();
+            Ok([
+                high,
+                low,
+                u8::from(share.extendable),
+                share.iteration_exponent,
+                share.group_index,
+                share.group_threshold,
+                share.group_count,
+                share.member_index,
+                share.member_threshold,
+            ])
+        })?;
+        unsafe { write_out(out, &fields) };
+        Ok(())
+    })
+}
+
+/// [`kc_entry_open_key`]'s forms; see [`key_text`].
+/// 64 hex digits, `0x` or `0X` before them or not: an EVM or a TRON key.
+pub const KC_KEY_FORM_HEX: u8 = 1;
+/// A Solana keypair: Base58 of its 64 bytes, a JSON list of them, or 128 hex
+/// digits; the public half must be the secret's.
+pub const KC_KEY_FORM_SOLANA: u8 = 2;
+/// A compressed WIF with the version byte `0x80`: a Zcash transparent key.
+pub const KC_KEY_FORM_WIF: u8 = 3;
+/// A Bitcoin key: a WIF, compressed or not, with Electrum's prefix or 3.0
+/// version byte or neither — `ImportedBitcoinKey.parse`'s forms.
+pub const KC_KEY_FORM_BITCOIN: u8 = 4;
+
+/// How many bytes [`kc_entry_open_key`] writes to its detail.
+pub const KC_KEY_DETAIL: usize = 4;
+
+/// [`KC_ERR_KEY_TEXT`]'s problems, the detail's first byte: the app's
+/// `ImportedKeyProblem` …
+pub const KC_KEY_PROBLEM_NOT_THIS_FORMAT: u8 = 1;
+pub const KC_KEY_PROBLEM_KEYPAIR_MISMATCH: u8 = 2;
+/// … and its `BitcoinKeyProblem`.
+pub const KC_KEY_PROBLEM_NOT_A_KEY: u8 = 10;
+pub const KC_KEY_PROBLEM_TEST_NETWORK: u8 = 11;
+pub const KC_KEY_PROBLEM_NOT_BITCOIN: u8 = 12;
+pub const KC_KEY_PROBLEM_UNKNOWN_FORM: u8 = 13;
+pub const KC_KEY_PROBLEM_SCRIPT: u8 = 14;
+pub const KC_KEY_PROBLEM_SEGWIT_NEEDS_COMPRESSED: u8 = 15;
+pub const KC_KEY_PROBLEM_ENCRYPTED: u8 = 16;
+pub const KC_KEY_PROBLEM_MINI_KEY: u8 = 17;
+pub const KC_KEY_PROBLEM_BARE_HEX: u8 = 18;
+pub const KC_KEY_PROBLEM_EXTENDED_KEY: u8 = 19;
+pub const KC_KEY_PROBLEM_ADDRESS: u8 = 20;
+
+/// The curves a form's key opens on: the released networks' (8c-3).
+fn form_takes(form: u8, curve: i32) -> bool {
+    matches!(
+        (form, curve),
+        (KC_KEY_FORM_HEX, KC_CURVE_SECP256K1_EVM | KC_CURVE_SECP256K1_TRON)
+            | (KC_KEY_FORM_SOLANA, KC_CURVE_ED25519_SOLANA)
+            | (KC_KEY_FORM_WIF, KC_CURVE_SECP256K1_ZCASH)
+            | (KC_KEY_FORM_BITCOIN, KC_CURVE_SECP256K1_BITCOIN)
+    )
+}
+
+/// Reads the private key key entry [entry] holds as [form] — one of the
+/// `KC_KEY_FORM_` codes — and opens a one-key session on it for [curve], as
+/// [`kc_open_key`] does, its handle written to [out_handle] (8c-3, ABI 50).
+/// **Neither the text nor the key's bytes cross the ABI**: the person typed
+/// or pasted the key into the entry, it is read here, and the session holds
+/// it.
+///
+/// [out_detail] (at least [`KC_KEY_DETAIL`] bytes, zeroed first) says what a
+/// screen needs of the form: on success, for a Bitcoin key, byte 1 is 1 for
+/// a compressed key, byte 2 the type it states (0 none, 1 Legacy, 2 wrapped
+/// SegWit, 3 native SegWit) and byte 3 how (0 not at all, 1 Electrum's
+/// prefix, 2 its 3.0 version byte); on [`KC_ERR_KEY_TEXT`], byte 0 is why,
+/// a `KC_KEY_PROBLEM_` code.
+///
+/// Text that is not a key in [form] is [`KC_ERR_KEY_TEXT`]; a key out of
+/// the curve's range, [`KC_ERR_KEY`]; a word entry, [`KC_ERR_KIND`]; a form
+/// [curve] does not take — hex on EVM and TRON, a keypair on Solana, a WIF on
+/// Zcash, Bitcoin's forms on Bitcoin — [`KC_ERR_ARGUMENT`]. The entry is left
+/// as it is, for the caller to close; [out_handle] is set to 0 first.
+///
+/// # Safety
+/// [out_handle] must point to a writable `u64`, and [out_detail] to
+/// `out_detail_len` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kc_entry_open_key(
+    entry: u64,
+    form: u8,
+    curve: i32,
+    out_handle: *mut u64,
+    out_detail: *mut u8,
+    out_detail_len: usize,
+) -> i32 {
+    if out_handle.is_null() || out_detail.is_null() || out_detail_len < KC_KEY_DETAIL {
+        return KC_ERR_ARGUMENT;
+    }
+    unsafe {
+        out_handle.write_unaligned(0);
+        write_out(out_detail, &[0u8; KC_KEY_DETAIL]);
+    }
+    guarded(|| {
+        if !form_takes(form, curve) {
+            return Err(Refusal::Argument);
+        }
+        // Read with the entries' lock held, and let go before the sessions'
+        // is taken: the two are never held together.
+        let read = entry::with_entry(entry, |e| {
+            if e.list() != entry::List::Key {
+                return Err(Refusal::Kind);
+            }
+            Ok(key_text::read(form, e.text()))
+        })?;
+        let read = match read {
+            Ok(read) => read,
+            Err(problem) => {
+                unsafe { write_out(out_detail, &[problem as u8]) };
+                return Err(Refusal::KeyText);
+            }
+        };
+        unsafe { issue_key(curve, &read.secret[..], out_handle) }?;
+        unsafe { write_out(out_detail, &[0, read.compressed, read.stated, read.encoding]) };
+        Ok(())
+    })
+}
+
+/// Closes entry [entry], erasing what it held. An unknown or closed one is
+/// [`KC_ERR_HANDLE`].
+#[unsafe(no_mangle)]
+pub extern "C" fn kc_entry_close(entry: u64) -> i32 {
+    guarded(|| entry::entries().remove(&entry).map(drop).ok_or(Refusal::Handle))
+}
+
 /// Writes 1 to [out_matches] when [candidate] (UTF-8, `candidate_len` bytes)
 /// is the phrase [handle] was opened on, and 0 when it is another — phase 6c,
 /// the question a split backup's restore asks of the open wallet.
@@ -1295,9 +2120,13 @@ fn phrase_entropy(handle: u64) -> Result<slip39::Secret, Refusal> {
 /// **What leaves is sealed.** [out] receives, as JSON, one object per share
 /// in member order — `set`, `g`, `m`, `t`, `salt`, `ct`, the body
 /// `SealedShare` writes for version 4 (`labelBoundVersion`) less what the
-/// caller already holds — and only the share at [paper_index] carries its
-/// words, under `w`, for the screen a person writes them down from. 255 is
-/// no paper share. [labels] is JSON: `bid` (32 lowercase hex digits, or
+/// caller already holds — and the share at [paper_index] carries, under
+/// `paper`, the number its words are kept under here (step 2b, ABI 47):
+/// drawn for the screen a person writes them down from
+/// ([`kc_paper_draw_word`]), compared with what they type back
+/// ([`kc_paper_compare`]), and closed by [`kc_paper_close`] or
+/// [`kc_close_all`]. **No share's words leave as text.** 255 is no paper
+/// share. [labels] is JSON: `bid` (32 lowercase hex digits, or
 /// null), `at` (the date as the app writes it) and Argon2id's `m`, `t` and
 /// `p`, within `ShareKdf.fromJson`'s bounds; [password] is its NFC UTF-8
 /// bytes. One group, extendable, no SLIP-39 passphrase, as
@@ -1309,7 +2138,8 @@ fn phrase_entropy(handle: u64) -> Result<slip39::Secret, Refusal> {
 /// out of bounds are [`KC_ERR_ARGUMENT`], before anything is split; a
 /// one-key session is [`KC_ERR_KIND`]. The JSON's length is written to
 /// [out_len]; when [out_cap] is less, [`KC_ERR_BUFFER`] — and the shares made
-/// for that call are gone: ask with room for 16 (64 KiB).
+/// for that call are gone, the paper share's words with them: ask with room
+/// for 16 (64 KiB).
 ///
 /// # Safety
 /// [password] and [labels] must point to their lengths of readable bytes,
@@ -1369,8 +2199,10 @@ pub unsafe extern "C" fn kc_slip39_backup(
         let shares = groups.pop().ok_or(Refusal::Internal)?;
         drop(entropy);
 
-        // Written into one buffer of its final size, since a paper share's
-        // words are in it.
+        // The paper share's number, taken before its words are kept: they are
+        // kept only once the JSON that names them has been handed over.
+        let paper_id = if paper_index == 255 { 0 } else { words::next_id() };
+        let mut paper: Option<words::Paper> = None;
         let mut json = Zeroizing::new(String::with_capacity(64 * 1024));
         json.push('[');
         for (i, words) in shares.iter().enumerate() {
@@ -1383,9 +2215,8 @@ pub unsafe extern "C" fn kc_slip39_backup(
                 sealed.set_id, sealed.group_index, sealed.member_index, sealed.threshold, sealed.salt, sealed.ciphertext
             ));
             if usize::from(paper_index) == i {
-                json.push_str(r#","w":""#);
-                json.push_str(words);
-                json.push('"');
+                json.push_str(&format!(r#","paper":{paper_id}"#));
+                paper = Some(words::Paper::new(words));
             }
             json.push('}');
         }
@@ -1395,14 +2226,18 @@ pub unsafe extern "C" fn kc_slip39_backup(
             return Err(Refusal::Buffer);
         }
         unsafe { write_out(out, json.as_bytes()) };
+        if let Some(paper) = paper {
+            words::keep_paper(paper_id, paper);
+        }
         Ok(())
     })
 }
 
 /// Writes 1 to [out_restores] when the sealed shares in [shares] — a JSON
 /// list of the bodies a backup's stores hold, as `SealedShare.toJson` writes
-/// them — and the typed words in [paper] (none when `paper_len` is 0) give
-/// back the phrase [handle] was opened on **from every set of [threshold]**,
+/// them — and the paper share kept under [paper] (none when 0; a number
+/// [`kc_slip39_backup`] gave, ABI 47) give back the phrase [handle] was
+/// opened on **from every set of [threshold]**,
 /// and 0 when they do not — the check `ShareBackup` owes a person before it
 /// tells them they are safe (phase 7a).
 ///
@@ -1414,20 +2249,19 @@ pub unsafe extern "C" fn kc_slip39_backup(
 /// counted, or a set that does not recombine to the session's entropy
 /// (compared in constant time), is 0. Nothing of what is opened leaves: no
 /// words, no entropy. A one-key session is [`KC_ERR_KIND`]; [shares] that are
-/// not a JSON list, or a threshold below 2 or above 16, [`KC_ERR_ARGUMENT`].
+/// not a JSON list, or a threshold below 2 or above 16, [`KC_ERR_ARGUMENT`];
+/// an unknown or closed [paper], [`KC_ERR_HANDLE`].
 ///
 /// # Safety
-/// [shares], [paper] and [password] must point to their lengths of readable
-/// bytes ([paper] may be null when `paper_len` is 0) and [out_restores] to a
-/// writable byte.
+/// [shares] and [password] must point to their lengths of readable bytes and
+/// [out_restores] to a writable byte.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn kc_slip39_check(
     handle: u64,
     shares: *const u8,
     shares_len: usize,
-    paper: *const u8,
-    paper_len: usize,
+    paper: u64,
     threshold: u8,
     password: *const u8,
     password_len: usize,
@@ -1445,10 +2279,11 @@ pub unsafe extern "C" fn kc_slip39_check(
         let bodies: serde_json::Value =
             serde_json::from_slice(unsafe { input(shares, shares_len) }?).map_err(|_| Refusal::Argument)?;
         let bodies = bodies.as_array().ok_or(Refusal::Argument)?;
-        let paper = if paper_len == 0 {
+        // Copied out, so the paper table is not held through Argon2id.
+        let paper = if paper == 0 {
             None
         } else {
-            Some(core::str::from_utf8(unsafe { input(paper, paper_len) }?).map_err(|_| Refusal::Argument)?)
+            Some(words::with_paper(paper, |p| Ok(Zeroizing::new(p.words().to_string())))?)
         };
         let entropy = phrase_entropy(handle)?;
 
@@ -1462,10 +2297,10 @@ pub unsafe extern "C" fn kc_slip39_check(
             }
         }
         if let Some(words) = paper {
-            match slip39::decode_share(words) {
+            match slip39::decode_share(&words) {
                 Ok(share) => {
                     if !counted.iter().any(|(m, _)| *m == share.member_index) {
-                        counted.push((share.member_index, Zeroizing::new(words.to_string())));
+                        counted.push((share.member_index, words));
                     }
                 }
                 // A paper share that is not one: the backup does not stand.
@@ -1513,10 +2348,11 @@ pub unsafe extern "C" fn kc_slip39_check(
 /// (`docs/RUST_KEY_CORE_DESIGN.md#phase-7`).
 ///
 /// **`ShareBackup.restore`, here.** [shares] is a JSON list of the bodies the
-/// stores hold for one backup, any version this app has written; [extra] a
-/// JSON list of typed shares' words. Each body is opened under [password] (NFC
-/// UTF-8); the words are the typed ones and then those opened, repeats
-/// removed. How many are needed: the most any opened body says, at least
+/// stores hold for one backup, any version this app has written; [entry] the
+/// SLIP-39 entry a written share was typed into on the app's own keyboard (0:
+/// none; since ABI 49 the typed words never cross the ABI, 8c-2), left as it
+/// is. Each body is opened under [password] (NFC UTF-8); the words are the
+/// typed ones and then those opened, repeats removed. How many are needed: the most any opened body says, at least
 /// [min_threshold] (a paper note's), or else what the typed words say, or
 /// two. Every set of that many is tried until one recombines to a phrase's
 /// entropy (16 or 32 bytes), and the session is opened on it — **the phrase
@@ -1527,19 +2363,19 @@ pub unsafe extern "C" fn kc_slip39_check(
 /// Too few read is [`KC_ERR_SHARE_PASSWORD`] when a stored copy failed its
 /// tag, else [`KC_ERR_SHARE_ALTERED`] when one opened and disagreed with its
 /// labels, else [`KC_ERR_SHARE`]; enough read and no set restoring is
-/// [`KC_ERR_SHARE`]. A list that is not one is [`KC_ERR_ARGUMENT`].
-/// [out_handle] is 0 on any refusal.
+/// [`KC_ERR_SHARE`]. A list that is not one is [`KC_ERR_ARGUMENT`]; a
+/// phrase's entry [`KC_ERR_KIND`]; an unknown or closed one
+/// [`KC_ERR_HANDLE`]. [out_handle] is 0 on any refusal.
 ///
 /// # Safety
-/// [shares], [extra] and [password] must point to their lengths of readable
-/// bytes, and the three outputs to writable ones.
+/// [shares] and [password] must point to their lengths of readable bytes,
+/// and the three outputs to writable ones.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn kc_slip39_restore(
     shares: *const u8,
     shares_len: usize,
-    extra: *const u8,
-    extra_len: usize,
+    entry: u64,
     min_threshold: u8,
     password: *const u8,
     password_len: usize,
@@ -1560,15 +2396,13 @@ pub unsafe extern "C" fn kc_slip39_restore(
         let bodies: serde_json::Value =
             serde_json::from_slice(unsafe { input(shares, shares_len) }?).map_err(|_| Refusal::Argument)?;
         let bodies = bodies.as_array().ok_or(Refusal::Argument)?;
-        let mut typed: serde_json::Value =
-            serde_json::from_slice(unsafe { input(extra, extra_len) }?).map_err(|_| Refusal::Argument)?;
-        let typed = typed.as_array_mut().ok_or(Refusal::Argument)?;
-
+        // The typed share copied out of its entry before any Argon2id, so the
+        // screen's keys and pictures are not held up behind the entries' lock.
         let mut words: Vec<Zeroizing<String>> = Vec::new();
-        for value in typed.iter_mut() {
-            match value {
-                serde_json::Value::String(w) => words.push(Zeroizing::new(core::mem::take(w))),
-                _ => return Err(Refusal::Argument),
+        if entry != 0 {
+            let typed = entry::words_of(entry, entry::List::Slip39)?;
+            if !typed.is_empty() {
+                words.push(typed);
             }
         }
         let typed_count = words.len();
@@ -1596,7 +2430,15 @@ pub unsafe extern "C" fn kc_slip39_restore(
         // One share typed in and also read from a store is one share.
         let mut distinct: Vec<Zeroizing<String>> = Vec::new();
         for w in words {
-            let normal = Zeroizing::new(w.split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>().join(" "));
+            // Folded into one erased string, never a word at a time into
+            // strings that are let go unerased.
+            let mut normal = Zeroizing::new(String::with_capacity(w.len()));
+            for word in w.split_whitespace() {
+                if !normal.is_empty() {
+                    normal.push(' ');
+                }
+                normal.extend(word.chars().map(|c| c.to_ascii_lowercase()));
+            }
             if !distinct.iter().any(|d| **d == *normal) {
                 distinct.push(normal);
             }
@@ -1715,6 +2557,76 @@ pub unsafe extern "C" fn kc_seal_phrase(
         unsafe { write_out(out, &record) };
         Ok(())
     })
+}
+
+/// How many bytes [`kc_seal_key`] writes: a nonce, the key's 32 bytes sealed,
+/// and the tag.
+pub const KC_SEALED_KEY_LEN: usize = 12 + 32 + 16;
+
+/// Seals the key one-key session [handle] holds under [key], the account key
+/// (32 bytes), and writes the record to [out] and its length to [out_len]
+/// (8c-3, ABI 50): the record `VaultKeeper.sealKeyWithAccountKey` wrote in
+/// Dart until now, in the wallet's layout, which [`kc_open_sealed_key`] opens
+/// at the next unlock. **The key's bytes never cross the ABI**; a key read
+/// from a key entry ([`kc_entry_open_key`]) goes into the vault without ever
+/// being Dart bytes. It gives the caller no more than
+/// [`kc_secp256k1_export_private_key`] already does.
+///
+/// A phrase's session is [`KC_ERR_KIND`] (its record is
+/// [`kc_seal_phrase`]'s); [out_cap] below [`KC_SEALED_KEY_LEN`] is
+/// [`KC_ERR_BUFFER`] with the length written.
+///
+/// # Safety
+/// [key] must point to `key_len` readable bytes, [out] to `out_cap` writable
+/// ones (or be null with `out_cap` 0) and [out_len] to a writable `usize`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kc_seal_key(
+    handle: u64,
+    key: *const u8,
+    key_len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if out_len.is_null() {
+        return KC_ERR_ARGUMENT;
+    }
+    unsafe { out_len.write_unaligned(0) };
+    guarded(|| {
+        let key: &[u8; 32] =
+            unsafe { input(key, key_len) }?.try_into().map_err(|_| Refusal::Argument)?;
+        let record = with_held(handle, |held| seal::seal(&one_key(held)?[..], key))?;
+        unsafe { out_len.write_unaligned(record.len()) };
+        if out.is_null() || out_cap < record.len() {
+            return Err(Refusal::Buffer);
+        }
+        unsafe { write_out(out, &record) };
+        Ok(())
+    })
+}
+
+/// The 32 bytes a one-key session holds, whichever curve and network; a
+/// phrase is [`Refusal::Kind`].
+fn one_key(held: &Held) -> Result<&Zeroizing<[u8; 32]>, Refusal> {
+    match held {
+        Held::Seed(_) => Err(Refusal::Kind),
+        Held::Secp256k1(key)
+        | Held::BitcoinKey(key)
+        | Held::EvmKey(key)
+        | Held::Ed25519(key)
+        | Held::SolanaKey(key)
+        | Held::TronKey(key)
+        | Held::FilecoinKey(key)
+        | Held::IcpKey(key)
+        | Held::KaspaKey(key)
+        | Held::ZcashKey(key)
+        | Held::XrplKey(key)
+        | Held::CosmosKey(key)
+        | Held::StellarKey(key)
+        | Held::SuiKey(key)
+        | Held::AlgorandKey(key)
+        | Held::TezosKey(key) => Ok(key),
+    }
 }
 
 /// Opens one imported key — [secret], 32 bytes on [curve] — and writes its
@@ -1874,7 +2786,30 @@ pub extern "C" fn kc_close_all() -> u64 {
     let mut sessions = sessions();
     let count = sessions.len() as u64;
     sessions.clear();
+    // A quiz holds a phrase's words too (step 2), a paper share a split
+    // backup's (step 2b), and an entry what a person typed (step 3): nothing
+    // of any outlives a lock.
+    words::quizzes().clear();
+    words::papers().clear();
+    entry::entries().clear();
     count
+}
+
+/// [`kc_close_all`] in the shape of a Dart `NativeFinalizer`'s callback,
+/// `void (*)(void *token)`; the token is not read.
+///
+/// **For the end of the isolate that opened the wallet** (5 December 2026).
+/// Back on Home, with the wallet open, finished Android's activity and its
+/// Flutter engine with it, and the process lived on: no lock ran, and the
+/// seed and every imported key stayed in the sessions here until the process
+/// died — while the next activity, a new isolate, showed the unlock screen
+/// (`docs/MEMORY_RESIDUE.md#tenth`). Sessions are the process's, not an
+/// isolate's, so nothing closed them. The app attaches this, once, from its
+/// main isolate (`KeyCore.closeAllWhenThisIsolateEnds`); the Dart VM runs a
+/// native finalizer still attached when the isolate that made it shuts down.
+#[unsafe(no_mangle)]
+pub extern "C" fn kc_close_all_at_isolate_end(_token: *mut core::ffi::c_void) {
+    kc_close_all();
 }
 
 /// Writes the public key at [path] below [handle]'s seed to [out]: 33 bytes
@@ -3554,16 +4489,18 @@ fn zcash_key_at(held: &Held, path: &[u8]) -> Result<keys::DerivedKey, Refusal> {
 /// | Bytes | Field |
 /// |---|---|
 /// | 2 + path | the key every input is signed with: a phrase's at `m/44'/133'/…`, or `m` for a key opened as [`KC_CURVE_SECP256K1_ZCASH`] |
-/// | 4 + tx | the unsigned transaction exactly as ZIP-225 serialises it: version 5 under the overwinter flag (`0x80000005`), version group `0x26A7270A`, the consensus branch id, lock time 0, an expiry height above 0 and below 500,000,000; per input its outpoint, an empty `scriptSig` and the sequence `0xFFFFFFFE`; per output an amount above 0 and at most 21 million ZEC and a pay-to-public-key-hash or pay-to-script-hash script; no Sapling spend or output and no Orchard action |
+/// | 4 + tx | the unsigned transaction exactly as ZIP-225 serialises it: version 5 under the overwinter flag (`0x80000005`), version group `0x26A7270A`, the consensus branch id, lock time 0, an expiry height above 0 and below 500,000,000; per input its outpoint, an empty `scriptSig` and the sequence `0xFFFFFFFE`; per output an amount above 0 and at most 21 million ZEC and a pay-to-public-key-hash or pay-to-script-hash script, or — once, beside a payment — a memo: an amount of 0 and `OP_RETURN` with one shortest push of 1 to 80 bytes of printable ASCII; no Sapling spend or output and no Orchard action |
 /// | per input | 8 the amount of the coin it spends; 2 + that coin's script, a pay-to-public-key-hash one |
-/// | 1 per output | how the person wrote the recipient: 0 the transparent address its script spells, 1 ZIP-320's TEX form (a pay-to-public-key-hash output only) |
+/// | 1 per output | how the person wrote the recipient: 0 the transparent address its script spells, 1 ZIP-320's TEX form (a pay-to-public-key-hash output only); 2 a memo, no recipient (that output only, since ABI 43) |
 /// | 8 | the fee: the inputs' sum less the outputs' |
 ///
 /// A layout that does not read is [`KC_ERR_ARGUMENT`]. A send the module
 /// never writes — another version, group, lock time or sequence, no expiry,
 /// a `scriptSig`, no input or output, a script of another kind, an amount of
-/// zero or above the ceiling, a shielded part, an outpoint twice, a fee that
-/// is not the difference — is [`KC_ERR_TRANSACTION`], and so, under the lock,
+/// zero or above the ceiling, a memo with an amount, a second memo, a memo
+/// alone, a memo not spelt 2 or a recipient spelt 2, a shielded part, an
+/// outpoint twice, a fee that is not the difference — is
+/// [`KC_ERR_TRANSACTION`], and so, under the lock,
 /// is an input that does not spend the signing key's own script. A key that
 /// is not Zcash's is [`KC_ERR_KIND`], a phrase's path that is not Zcash's
 /// [`KC_ERR_PATH`].
@@ -3607,11 +4544,12 @@ pub unsafe extern "C" fn kc_zcash_sign_transaction(
 /// Reads [request] — in [`kc_zcash_sign_transaction`]'s layout — for the
 /// review screen ("the screen shows what the core read"), and writes the
 /// reading to [out] as UTF-8 JSON (`src/zcash.rs`): every input's outpoint
-/// (its transaction id as explorers write it) and amount; every output in
-/// order with its address, spelt here (`t1…`, `t3…` or `tex1…`), its amount,
-/// and whether it is the account's change; the sum sent to others, the sum
-/// spent, the fee, the expiry height, the transaction's ZIP-244 id and every
-/// input's signature digest.
+/// (its transaction id as explorers write it) and amount; every output but a
+/// memo in order with its address, spelt here (`t1…`, `t3…` or `tex1…`), its
+/// amount, and whether it is the account's change; `memo`, the memo's text,
+/// where an output carries one; the sum sent to others, the sum spent, the
+/// fee, the expiry height, the transaction's ZIP-244 id and every input's
+/// signature digest.
 ///
 /// **Held first, as the signature would hold it**: the send is one the module
 /// writes and, under the lock, every input spends the signing key's own
@@ -3707,56 +4645,116 @@ pub unsafe extern "C" fn kc_cardano_read_transaction(
     }
     guarded(|| {
         let body = unsafe { input(body, body_len) }?;
-        let (mut reading, hash) = cardano::reading(body)?;
-        let mut paths = Vec::new();
-        for path in cardano::signer_paths(unsafe { input(signers, signers_len) }?)? {
-            let path = keys::parse_path(path)?;
-            if !keys::is_cardano(&path) {
-                return Err(Refusal::Path);
-            }
-            paths.push(path);
-        }
-        let key_hashes = with_seed(handle, |seed| {
-            paths
-                .iter()
-                .map(|path| Ok(cardano::key_hash(&keys::cardano_public_key(&keys::derive_cardano(seed, path)?))))
-                .collect::<Result<Vec<_>, Refusal>>()
-        })?;
-        // A key named twice, or two paths of one payment key: a witness
-        // repeated in a set that holds each key once.
-        for (i, key_hash) in key_hashes.iter().enumerate() {
-            if key_hashes[..i].contains(key_hash) {
-                return Err(Refusal::Transaction);
-            }
-        }
-        if let serde_json::Value::Object(map) = &mut reading {
-            map.insert(
-                "witnesses".into(),
-                serde_json::Value::Array(
-                    key_hashes
-                        .iter()
-                        .map(|h| serde_json::Value::String(h.iter().map(|b| format!("{b:02x}")).collect()))
-                        .collect(),
-                ),
-            );
-        }
-        let json = serde_json::to_vec(&reading).map_err(|_| Refusal::Internal)?;
-        unsafe { out_len.write_unaligned(json.len()) };
-        if out.is_null() || out_cap < json.len() {
-            return Err(Refusal::Buffer);
-        }
-        unsafe { write_out(out, &json) };
-        // Kept once the reading is given, not when its length is asked — one
-        // entry for each signer it names.
-        let mut table = shown_cardano();
-        for key_hash in key_hashes {
-            if table.len() == MAX_SHOWN {
-                table.pop_front();
-            }
-            table.push_back((hash, key_hash));
-        }
-        Ok(())
+        let signers = unsafe { input(signers, signers_len) }?;
+        cardano_read(handle, body, None, signers, out, out_cap, out_len)
     })
+}
+
+/// Reads a Maya deposit out of Cardano (19 November 2026) as
+/// [`kc_cardano_read_transaction`] reads a send, and keeps it the same way
+/// for [`kc_cardano_sign`]: [body] carries a fifth key, the auxiliary data's
+/// BLAKE2b-256 (7), and [aux] — the auxiliary data, which travels beside the
+/// body and which the witnesses commit to through that hash — must hash to it
+/// and be exactly a CIP-20 message, `{674: {"msg": [text, …]}}`, one to
+/// eight texts of one to 64 printable ASCII bytes (`src/cardano.rs`,
+/// `deposit_memo`). The reading carries `memo`, their join, beside what
+/// [`kc_cardano_read_transaction`] writes.
+///
+/// A body or auxiliary data of any other shape, or a hash that does not
+/// match, is [`KC_ERR_TRANSACTION`]; the signers, the buffer and the keeping
+/// are [`kc_cardano_read_transaction`]'s.
+///
+/// # Safety
+/// [body] must point to `body_len` readable bytes, [aux] to `aux_len` ones,
+/// [signers] to `signers_len` ones, a non-null [out] to `out_cap` writable
+/// ones, and [out_len] to a writable `usize`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn kc_cardano_read_deposit(
+    handle: u64,
+    body: *const u8,
+    body_len: usize,
+    aux: *const u8,
+    aux_len: usize,
+    signers: *const u8,
+    signers_len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if out_len.is_null() {
+        return KC_ERR_ARGUMENT;
+    }
+    guarded(|| {
+        let body = unsafe { input(body, body_len) }?;
+        let aux = unsafe { input(aux, aux_len) }?;
+        let signers = unsafe { input(signers, signers_len) }?;
+        cardano_read(handle, body, Some(aux), signers, out, out_cap, out_len)
+    })
+}
+
+/// The reading of [`kc_cardano_read_transaction`] and
+/// [`kc_cardano_read_deposit`], inside [`guarded`]: the body (with [aux] for
+/// a deposit) read, the signers' keys derived and held one to a payment key,
+/// the JSON written, and the hash kept for each signer.
+fn cardano_read(
+    handle: u64,
+    body: &[u8],
+    aux: Option<&[u8]>,
+    signers: &[u8],
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> Result<(), Refusal> {
+    let (mut reading, hash) = cardano::reading(body, aux)?;
+    let mut paths = Vec::new();
+    for path in cardano::signer_paths(signers)? {
+        let path = keys::parse_path(path)?;
+        if !keys::is_cardano(&path) {
+            return Err(Refusal::Path);
+        }
+        paths.push(path);
+    }
+    let key_hashes = with_seed(handle, |seed| {
+        paths
+            .iter()
+            .map(|path| Ok(cardano::key_hash(&keys::cardano_public_key(&keys::derive_cardano(seed, path)?))))
+            .collect::<Result<Vec<_>, Refusal>>()
+    })?;
+    // A key named twice, or two paths of one payment key: a witness
+    // repeated in a set that holds each key once.
+    for (i, key_hash) in key_hashes.iter().enumerate() {
+        if key_hashes[..i].contains(key_hash) {
+            return Err(Refusal::Transaction);
+        }
+    }
+    if let serde_json::Value::Object(map) = &mut reading {
+        map.insert(
+            "witnesses".into(),
+            serde_json::Value::Array(
+                key_hashes
+                    .iter()
+                    .map(|h| serde_json::Value::String(h.iter().map(|b| format!("{b:02x}")).collect()))
+                    .collect(),
+            ),
+        );
+    }
+    let json = serde_json::to_vec(&reading).map_err(|_| Refusal::Internal)?;
+    unsafe { out_len.write_unaligned(json.len()) };
+    if out.is_null() || out_cap < json.len() {
+        return Err(Refusal::Buffer);
+    }
+    unsafe { write_out(out, &json) };
+    // Kept once the reading is given, not when its length is asked — one
+    // entry for each signer it names.
+    let mut table = shown_cardano();
+    for key_hash in key_hashes {
+        if table.len() == MAX_SHOWN {
+            table.pop_front();
+        }
+        table.push_back((hash, key_hash));
+    }
+    Ok(())
 }
 
 /// Writes the 32-byte ed25519 private key at [path] below [handle]'s seed to

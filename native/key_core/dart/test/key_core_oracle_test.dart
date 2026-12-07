@@ -2406,6 +2406,468 @@ void main() {
     });
   });
 
+  group('a phrase made in the core (ABI 45)', () {
+    Matcher refused(KeyCoreRefusal why) => throwsA(isA<KeyCoreException>()
+        .having((e) => e.refusal, 'refusal', why));
+    const path = "m/44'/60'/0'/0/0";
+
+    test('is a wallet the vault can keep and open again', () {
+      final key = Uint8List.fromList(List<int>.generate(32, (i) => 0x40 + i));
+      for (final words in [12, 24]) {
+        final made = core.generate(words: words);
+        addTearDown(made.close);
+        final record = made.sealPhrase(key);
+        // 12 + the words + 16: 12 words are at least 47 bytes, 24 at least 95.
+        expect(record.length, greaterThanOrEqualTo(words == 12 ? 75 : 123));
+        final reopened = core.openSealed(record, key);
+        addTearDown(reopened.close);
+        expect(reopened.secp256k1PublicKey(path), made.secp256k1PublicKey(path),
+            reason: '$words words');
+        expect(reopened.ed25519PublicKey("m/44'/501'/0'/0'"),
+            made.ed25519PublicKey("m/44'/501'/0'/0'"),
+            reason: '$words words');
+      }
+    });
+
+    test('is a new wallet every time', () {
+      final seen = <String>{};
+      for (var i = 0; i < 100; i++) {
+        final made = core.generate();
+        seen.add(BytesUtils.toHexString(made.secp256k1PublicKey(path)));
+        made.close();
+      }
+      expect(seen, hasLength(100));
+    });
+
+    test('is made only of twelve or twenty-four words', () {
+      for (final words in [0, 1, 11, 13, 15, 18, 21, 25, -1]) {
+        expect(() => core.generate(words: words),
+            refused(KeyCoreRefusal.argument),
+            reason: '$words words');
+      }
+    });
+  });
+
+  group('a phrase drawn and quizzed in the core (ABI 46)', () {
+    // Letter k's cell is coverage 10 + k everywhere, so a drawn pixel names
+    // the letter it came from.
+    final sheet = GlyphSheet(
+        Uint8List.fromList([
+          for (var k = 0; k < 26; k++) ...List.filled(6, 10 + k),
+        ]),
+        cellWidth: 3,
+        cellHeight: 2);
+    String lettersOf(Uint8List picture) => String.fromCharCodes([
+          for (var cell = 0; cell < 8; cell++)
+            if (picture[cell * 3 * 4 + 3] != 0) 97 + picture[cell * 3 * 4 + 3] - 10,
+        ]);
+    const phrase = 'legal winner thank year wave sausage worth useful legal '
+        'winner thank yellow';
+
+    test('every word drawn, and spelled only for a screen reader', () {
+      final session = core.open(phrase);
+      addTearDown(session.close);
+      expect(session.wordCount, 12);
+      final words = phrase.split(' ');
+      for (var i = 0; i < 12; i++) {
+        final picture = session.drawWord(i, sheet, 0xffffffff);
+        expect(picture, hasLength(sheet.pictureLength));
+        expect(lettersOf(picture), words[i], reason: 'word $i');
+        expect(session.wordTextForScreenReader(i), words[i]);
+      }
+      expect(() => session.drawWord(12, sheet, 0xffffffff),
+          throwsA(isA<KeyCoreException>()
+              .having((e) => e.refusal, 'refusal', KeyCoreRefusal.argument)));
+    });
+
+    test('a quiz: the right picks pass, any wrong one fails, nothing says which', () {
+      final session = core.open(phrase);
+      addTearDown(session.close);
+      final words = phrase.split(' ');
+      for (var round = 0; round < 20; round++) {
+        final quiz = session.newQuiz();
+        final picks = <int>[];
+        for (var q = 0; q < KeyCoreQuiz.questions; q++) {
+          final position = quiz.position(q);
+          final options = [
+            for (var o = 0; o < KeyCoreQuiz.options; o++)
+              lettersOf(quiz.drawOption(q, o, sheet, 0xffffffff)),
+          ];
+          final right = [
+            for (var o = 0; o < options.length; o++)
+              if (options[o] == words[position]) o,
+          ];
+          expect(right, hasLength(1), reason: '$options');
+          picks.add(right.single);
+        }
+        expect(quiz.check(picks), isTrue);
+        expect(quiz.check([...picks]..[1] = (picks[1] + 1) % 4), isFalse);
+        quiz.close();
+        expect(() => quiz.check(picks), throwsA(isA<KeyCoreException>()));
+      }
+    });
+  });
+
+  group('a split backup paper share kept and drawn in the core (ABI 47)', () {
+    final sheet = GlyphSheet(
+        Uint8List.fromList([
+          for (var k = 0; k < 26; k++) ...List.filled(6, 10 + k),
+        ]),
+        cellWidth: 3,
+        cellHeight: 2);
+    String lettersOf(Uint8List picture) => String.fromCharCodes([
+          for (var cell = 0; cell < 8; cell++)
+            if (picture[cell * 3 * 4 + 3] != 0) 97 + picture[cell * 3 * 4 + 3] - 10,
+        ]);
+    const phrase = 'legal winner thank year wave sausage worth useful legal '
+        'winner thank yellow';
+    final labels = jsonEncode({
+      'bid': null,
+      'at': '2026-12-03T00:00:00.000Z',
+      'm': 8192,
+      't': 1,
+      'p': 1,
+    });
+
+    KeyCorePaper made(KeyCoreSession session, {int paperIndex = 2}) {
+      final json = jsonDecode(session.slip39Backup(
+        threshold: 2,
+        count: 3,
+        paperIndex: paperIndex,
+        password: utf8.encode('a password'),
+        labels: labels,
+      )) as List;
+      for (final share in json.cast<Map<String, dynamic>>()) {
+        expect(share.containsKey('w'), isFalse, reason: 'no words in the JSON');
+      }
+      return core.paperShare(json[paperIndex]['paper'] as int);
+    }
+
+    test('drawn word by word, spelled only for a screen reader, compared whole',
+        () {
+      final session = core.open(phrase);
+      addTearDown(session.close);
+      final paper = made(session);
+      addTearDown(paper.close);
+      expect(paper.wordCount, 20);
+      final words = [
+        for (var i = 0; i < 20; i++) paper.wordTextForScreenReader(i),
+      ];
+      for (var i = 0; i < 20; i++) {
+        expect(lettersOf(paper.drawWord(i, sheet, 0xffffffff)), words[i],
+            reason: 'word $i');
+      }
+      final share = words.join(' ');
+      expect(paper.matches(share), isTrue);
+      expect(paper.matches('  ${share.toUpperCase().replaceAll(' ', '\n')} '),
+          isTrue);
+      expect(paper.matches(([...words]..insert(0, words.removeLast())).join(' ')),
+          isFalse);
+      expect(paper.matches(''), isFalse);
+      expect(paper.heldIn('saved: $share, thanks'), isTrue);
+      expect(paper.matches('saved: $share, thanks'), isFalse);
+      expect(paper.heldIn('nothing of it'), isFalse);
+    });
+
+    test('outlives its session until closed or the lock, and closes once', () {
+      final session = core.open(phrase);
+      final paper = made(session, paperIndex: 0);
+      session.close();
+      expect(paper.wordCount, 20, reason: 'the session closed, the share kept');
+      paper.close();
+      expect(() => paper.wordCount,
+          throwsA(isA<KeyCoreException>()
+              .having((e) => e.refusal, 'refusal', KeyCoreRefusal.handle)));
+      paper.close(); // closed already: not an error
+      final again = core.open(phrase);
+      final kept = made(again);
+      core.closeAll();
+      expect(() => kept.matches('anything'), throwsA(isA<KeyCoreException>()));
+    });
+  });
+
+  group('what a person types, kept in the core (ABI 48)', () {
+    final sheet = GlyphSheet(
+        Uint8List.fromList([
+          for (var k = 0; k < 26; k++) ...List.filled(6, 10 + k),
+        ]),
+        cellWidth: 3,
+        cellHeight: 2);
+    String lettersOf(Uint8List picture) => String.fromCharCodes([
+          for (var cell = 0; cell < 8; cell++)
+            if (picture[cell * 3 * 4 + 3] != 0) 97 + picture[cell * 3 * 4 + 3] - 10,
+        ]);
+    const phrase = 'legal winner thank year wave sausage worth useful legal '
+        'winner thank yellow';
+
+    bool typeAll(KeyCoreEntry entry, String text) =>
+        text.codeUnits.every(entry.key);
+
+    test('typed key by key, it opens the wallet the phrase spells', () {
+      final entry = core.newEntry(KeyCoreWordList.bip39);
+      addTearDown(entry.close);
+      expect(typeAll(entry, phrase), isTrue);
+      expect(entry.wordCount, 12);
+      expect(entry.wordState(11), KeyCoreWordState.onList);
+      final words = phrase.split(' ');
+      for (var i = 0; i < 12; i++) {
+        expect(lettersOf(entry.drawWord(i, sheet, 0xffffffff)), words[i],
+            reason: 'word $i');
+        expect(entry.wordTextForScreenReader(i), words[i]);
+      }
+      final typed = entry.open();
+      addTearDown(typed.close);
+      final passed = core.open(phrase);
+      addTearDown(passed.close);
+      expect(typed.matchesSession(passed), isTrue);
+      expect(typed.secp256k1PublicKey("m/44'/60'/0'/0/0"),
+          passed.secp256k1PublicKey("m/44'/60'/0'/0/0"));
+    });
+
+    test('keys it refuses come back false and change nothing', () {
+      final entry = core.newEntry(KeyCoreWordList.bip39);
+      addTearDown(entry.close);
+      expect(typeAll(entry, 'abstract'), isTrue);
+      expect(entry.key('s'.codeUnitAt(0)), isFalse, reason: 'a ninth letter');
+      expect(entry.key('A'.codeUnitAt(0)), isFalse, reason: 'not lowercase');
+      expect(entry.key('1'.codeUnitAt(0)), isFalse);
+      expect(entry.wordTextForScreenReader(0), 'abstract');
+      expect(entry.key(KeyCoreEntry.backspace), isTrue);
+      expect(entry.wordTextForScreenReader(0), 'abstrac');
+      expect(entry.wordState(0), KeyCoreWordState.typing);
+      expect(entry.suggestionCount, 1);
+      expect(entry.key('x'.codeUnitAt(0)), isTrue);
+      expect(entry.wordState(0), KeyCoreWordState.notOnList);
+      expect(entry.suggestionCount, 0);
+      expect(entry.takeSuggestion(0), isFalse, reason: 'none begins so');
+    });
+
+    test('suggestions are the list\'s words that begin as typed', () {
+      final entry = core.newEntry(KeyCoreWordList.bip39);
+      addTearDown(entry.close);
+      expect(typeAll(entry, 'act'), isTrue);
+      expect(entry.wordState(0), KeyCoreWordState.onList);
+      expect(entry.suggestionCount, 4);
+      expect([
+        for (var i = 0; i < 4; i++) entry.suggestionTextForScreenReader(i),
+      ], ['act', 'action', 'actor', 'actress']);
+      expect(lettersOf(entry.drawSuggestion(2, sheet, 0xffffffff)), 'actor');
+      expect(entry.takeSuggestion(3), isTrue);
+      expect(entry.wordTextForScreenReader(0), 'actress');
+      expect(entry.suggestionCount, 0, reason: 'the word is finished');
+      expect(entry.key(KeyCoreEntry.space), isTrue, reason: 'nothing to finish');
+      expect(entry.wordCount, 1);
+    });
+
+    test('a paste is folded or refused whole', () {
+      final entry = core.newEntry(KeyCoreWordList.bip39);
+      addTearDown(entry.close);
+      expect(entry.paste('  ${phrase.toUpperCase().replaceAll(' ', '\n')}\n'),
+          isTrue);
+      expect(entry.wordCount, 12);
+      expect(entry.suggestionCount, 0);
+      for (final refused in ['1. legal winner', 'legal, winner', 'légal']) {
+        expect(entry.paste(refused), isFalse, reason: refused);
+        expect(entry.wordCount, 12, reason: 'left as it was');
+      }
+      final typed = entry.open();
+      addTearDown(typed.close);
+      final passed = core.open(phrase);
+      addTearDown(passed.close);
+      expect(typed.matchesSession(passed), isTrue);
+      entry.clear();
+      expect(entry.wordCount, 0);
+    });
+
+    test('words that are not a phrase, or a share, open nothing', () {
+      final entry = core.newEntry(KeyCoreWordList.bip39);
+      addTearDown(entry.close);
+      expect(entry.paste(phrase.replaceFirst('yellow', 'legal')), isTrue);
+      expect(() => entry.open(),
+          throwsA(isA<KeyCoreException>()
+              .having((e) => e.refusal, 'refusal', KeyCoreRefusal.phrase)));
+      final share = core.newEntry(KeyCoreWordList.slip39);
+      addTearDown(share.close);
+      expect(typeAll(share, 'academic acid'), isTrue);
+      expect(share.wordState(1), KeyCoreWordState.onList);
+      expect(() => share.open(),
+          throwsA(isA<KeyCoreException>()
+              .having((e) => e.refusal, 'refusal', KeyCoreRefusal.kind)));
+    });
+
+    test('lasts until closed or the lock, and closes once', () {
+      final entry = core.newEntry(KeyCoreWordList.bip39);
+      expect(typeAll(entry, 'legal'), isTrue);
+      entry.close();
+      expect(() => entry.wordCount,
+          throwsA(isA<KeyCoreException>()
+              .having((e) => e.refusal, 'refusal', KeyCoreRefusal.handle)));
+      expect(() => entry.key('a'.codeUnitAt(0)),
+          throwsA(isA<KeyCoreException>()));
+      entry.close(); // closed already: not an error
+      final kept = core.newEntry(KeyCoreWordList.slip39);
+      core.closeAll();
+      expect(() => kept.paste('academic'), throwsA(isA<KeyCoreException>()));
+    });
+  });
+
+  group('a share typed into the core (ABI 49)', () {
+    const phrase = 'legal winner thank year wave sausage worth useful legal '
+        'winner thank yellow';
+    const at = '2026-12-04T00:00:00.000Z';
+    final labels =
+        jsonEncode({'bid': null, 'at': at, 'm': 8192, 't': 1, 'p': 1});
+    final refusedAsKind = throwsA(isA<KeyCoreException>()
+        .having((e) => e.refusal, 'refusal', KeyCoreRefusal.kind));
+
+    /// A two-of-three backup of [session] with its paper share at
+    /// [paperIndex]: the core's JSON, the share kept there, and its words
+    /// through the screen reader's door.
+    ({List<Map<String, dynamic>> json, KeyCorePaper paper, String words}) made(
+        KeyCoreSession session, int paperIndex) {
+      final json = (jsonDecode(session.slip39Backup(
+        threshold: 2,
+        count: 3,
+        paperIndex: paperIndex,
+        password: utf8.encode('a password'),
+        labels: labels,
+      )) as List)
+          .cast<Map<String, dynamic>>();
+      final paper = core.paperShare(json[paperIndex]['paper'] as int);
+      final words = [
+        for (var i = 0; i < paper.wordCount; i++)
+          paper.wordTextForScreenReader(i),
+      ].join(' ');
+      return (json: json, paper: paper, words: words);
+    }
+
+    /// Share [s] as a store keeps it: a version 4 body.
+    Map<String, dynamic> body(Map<String, dynamic> s) => {
+          'v': 4, 'set': s['set'], 'bid': null, 'g': s['g'], 'm': s['m'],
+          't': s['t'], 'n': 3, 'salt': s['salt'],
+          'kdf': {'alg': 'argon2id', 'm': 8192, 't': 1, 'p': 1},
+          'ct': s['ct'], 'at': at,
+        };
+
+    bool typeAll(KeyCoreEntry entry, String text) =>
+        text.codeUnits.every(entry.key);
+
+    /// [words] with word [index] another on SLIP-39's list: one word wrong.
+    String oneWordWrong(String words, int index) {
+      final list = words.split(' ');
+      list[index] = list[index] == 'academic' ? 'acid' : 'academic';
+      return list.join(' ');
+    }
+
+    test('typed key by key, it says its fields and never its value', () {
+      final session = core.open(phrase);
+      addTearDown(session.close);
+      final m = made(session, 1);
+      addTearDown(m.paper.close);
+      final entry = core.newEntry(KeyCoreWordList.slip39);
+      addTearDown(entry.close);
+      expect(typeAll(entry, m.words), isTrue);
+      final fields = entry.share()!;
+      expect(fields.setIdHex, m.json[1]['set'],
+          reason: 'the set its stored copies are labelled with');
+      expect(
+          (
+            fields.extendable,
+            fields.groupIndex,
+            fields.groupThreshold,
+            fields.groupCount,
+            fields.memberIndex,
+            fields.memberThreshold,
+          ),
+          (true, 0, 1, 1, 1, 2));
+      expect(entry.wordCount, 20, reason: 'the entry left as it was');
+    });
+
+    test('words that are not a share give none; a phrase entry is refused',
+        () {
+      final session = core.open(phrase);
+      addTearDown(session.close);
+      final m = made(session, 0);
+      addTearDown(m.paper.close);
+      final wrong = core.newEntry(KeyCoreWordList.slip39);
+      addTearDown(wrong.close);
+      expect(wrong.paste(oneWordWrong(m.words, 6)), isTrue);
+      expect(wrong.share(), isNull, reason: 'one word wrong');
+      expect(wrong.paste(m.words.split(' ').take(19).join(' ')), isTrue);
+      expect(wrong.share(), isNull, reason: 'a word short');
+      wrong.clear();
+      expect(wrong.share(), isNull, reason: 'nothing typed');
+      final phraseEntry = core.newEntry(KeyCoreWordList.bip39);
+      addTearDown(phraseEntry.close);
+      expect(typeAll(phraseEntry, phrase), isTrue);
+      expect(phraseEntry.share, refusedAsKind);
+    });
+
+    test('typed back, it is compared with the paper share in the core', () {
+      final session = core.open(phrase);
+      addTearDown(session.close);
+      final m = made(session, 2);
+      addTearDown(m.paper.close);
+      final entry = core.newEntry(KeyCoreWordList.slip39);
+      addTearDown(entry.close);
+      expect(m.paper.matchesEntry(entry), isFalse, reason: 'nothing typed');
+      expect(typeAll(entry, m.words), isTrue);
+      expect(m.paper.matchesEntry(entry), isTrue);
+      expect(entry.key(KeyCoreEntry.backspace), isTrue);
+      expect(m.paper.matchesEntry(entry), isFalse, reason: 'a letter short');
+      final other = made(session, 2);
+      addTearDown(other.paper.close);
+      expect(other.paper.matchesEntry(entry), isFalse);
+      final phraseEntry = core.newEntry(KeyCoreWordList.bip39);
+      addTearDown(phraseEntry.close);
+      expect(() => m.paper.matchesEntry(phraseEntry), refusedAsKind);
+      other.paper.close();
+      expect(
+          () => other.paper.matchesEntry(entry),
+          throwsA(isA<KeyCoreException>()
+              .having((e) => e.refusal, 'refusal', KeyCoreRefusal.handle)));
+    });
+
+    test('a restore takes the typed share by its number, never its words', () {
+      final session = core.open(phrase);
+      addTearDown(session.close);
+      final m = made(session, 2);
+      addTearDown(m.paper.close);
+      final entry = core.newEntry(KeyCoreWordList.slip39);
+      addTearDown(entry.close);
+      expect(entry.paste(m.words.toUpperCase()), isTrue);
+      final restored = core.slip39Restore(
+        shares: jsonEncode([body(m.json[0])]),
+        entry: entry.number,
+        password: utf8.encode('a password'),
+      );
+      expect(restored.refusal, isNull);
+      addTearDown(restored.session!.close);
+      expect(restored.session!.matchesSession(session), isTrue);
+      expect((restored.needed, restored.read), (2, 2));
+      expect(entry.wordCount, 20, reason: 'the entry left as it was');
+      // Alone, it is one share of two; the same share stored and typed is
+      // still one.
+      final alone = core.slip39Restore(
+          shares: '[]', entry: entry.number, password: utf8.encode('a password'));
+      expect((alone.session, alone.refusal, alone.needed, alone.read),
+          (null, KeyCoreRefusal.share, 2, 1));
+      final twice = core.slip39Restore(
+          shares: jsonEncode([body(m.json[2])]),
+          entry: entry.number,
+          password: utf8.encode('a password'));
+      expect((twice.refusal, twice.read), (KeyCoreRefusal.share, 1));
+      final phraseEntry = core.newEntry(KeyCoreWordList.bip39);
+      addTearDown(phraseEntry.close);
+      expect(
+          () => core.slip39Restore(
+              shares: '[]',
+              entry: phraseEntry.number,
+              password: utf8.encode('a password')),
+          refusedAsKind);
+    });
+  });
+
   group('a phrase opened from its seal', () {
     // The record `src/tests.rs` and `tool/so_smoke.c` hold: the canonical
     // phrase sealed by pointycastle's AES-GCM, as `CryptoUtils.encryptBytes`
@@ -2602,6 +3064,187 @@ void main() {
                 .having((e) => e.refusal, 'refusal', KeyCoreRefusal.path)),
             reason: bad);
       }
+    });
+  });
+
+  group('a private key typed into the core (ABI 50, 8c-3)', () {
+    final random = Random(20261204);
+    Uint8List bytes(int n) =>
+        Uint8List.fromList(List.generate(n, (_) => random.nextInt(256)));
+    final order = BigInt.parse(
+        'fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141',
+        radix: 16);
+    Uint8List scalar() {
+      while (true) {
+        final candidate = bytes(32);
+        final n = BigintUtils.fromBytes(candidate);
+        if (n != BigInt.zero && n < order) return candidate;
+      }
+    }
+
+    final account = Uint8List.fromList(List.filled(32, 0x5a));
+    Matcher refused(KeyCoreRefusal why) => throwsA(isA<KeyCoreException>()
+        .having((e) => e.refusal, 'refusal', why));
+    Matcher problem(KeyCoreKeyProblem why) => throwsA(
+        isA<KeyCoreKeyTextRefused>().having((e) => e.problem, 'problem', why));
+
+    KeyCoreEntry typed(String text) {
+      final entry = core.newEntry(KeyCoreWordList.key);
+      addTearDown(entry.close);
+      expect(entry.paste(text), isTrue, reason: text);
+      return entry;
+    }
+
+    test('hex opens an EVM or a TRON key, sealed in the core and reopened',
+        () {
+      for (var i = 0; i < 20; i++) {
+        final secret = scalar();
+        final expected = Secp256k1PrivateKey.fromBytes(secret).publicKey;
+        for (final (text, curve) in [
+          (BytesUtils.toHexString(secret), KeyCoreCurve.evm),
+          (BytesUtils.toHexString(secret, prefix: '0x'), KeyCoreCurve.tron),
+        ]) {
+          final read = typed(text).openKey(KeyCoreKeyForm.hex, curve);
+          final record = read.session.sealKey(account);
+          final reopened = core.openSealedKey(curve, record, account);
+          try {
+            expect(read.session.secp256k1PublicKey('m'), expected.compressed);
+            expect((read.compressed, read.stated, read.encoding),
+                (false, null, KeyCoreKeyEncoding.plain));
+            expect(record, hasLength(60));
+            expect(reopened.secp256k1PublicKey('m'), expected.compressed);
+          } finally {
+            read.session.close();
+            reopened.close();
+          }
+        }
+      }
+    });
+
+    test('a Solana keypair in each form; halves that disagree refused', () {
+      for (var i = 0; i < 10; i++) {
+        final secret = bytes(32);
+        final public =
+            Ed25519PrivateKey.fromBytes(secret).publicKey.compressed.sublist(1);
+        final pair = [...secret, ...public];
+        for (final text in [
+          Base58Encoder.encode(pair),
+          jsonEncode(pair),
+          BytesUtils.toHexString(pair),
+        ]) {
+          final read = typed(text)
+              .openKey(KeyCoreKeyForm.solanaKeypair, KeyCoreCurve.solana);
+          try {
+            expect(read.session.ed25519PublicKey('m'), public, reason: text);
+          } finally {
+            read.session.close();
+          }
+        }
+        final wrong = [...pair]..[63] ^= 1;
+        expect(
+            () => typed(Base58Encoder.encode(wrong))
+                .openKey(KeyCoreKeyForm.solanaKeypair, KeyCoreCurve.solana),
+            problem(KeyCoreKeyProblem.keypairMismatch));
+      }
+    });
+
+    test('a Zcash WIF and Bitcoin\'s forms, read as blockchain_utils writes them',
+        () {
+      final secret = scalar();
+      final expected = Secp256k1PrivateKey.fromBytes(secret).publicKey;
+      String wif(int version, {bool compressed = true}) =>
+          Base58Encoder.checkEncode([version, ...secret, if (compressed) 1]);
+      final zcash =
+          typed(wif(0x80)).openKey(KeyCoreKeyForm.wif, KeyCoreCurve.zcash);
+      expect(zcash.session.secp256k1PublicKey('m'), expected.compressed);
+      zcash.session.close();
+      for (final (text, compressed, stated, encoding) in [
+        (wif(0x80), true, null, KeyCoreKeyEncoding.plain),
+        (wif(0x80, compressed: false), false, null, KeyCoreKeyEncoding.plain),
+        ('p2wpkh:${wif(0x80)}', true, KeyCoreStatedType.nativeSegwit,
+            KeyCoreKeyEncoding.electrumPrefix),
+        ('p2wpkh-p2sh:${wif(0x80)}', true, KeyCoreStatedType.nestedSegwit,
+            KeyCoreKeyEncoding.electrumPrefix),
+        ('p2pkh:${wif(0x80, compressed: false)}', false,
+            KeyCoreStatedType.legacy, KeyCoreKeyEncoding.electrumPrefix),
+        (wif(0x81), true, KeyCoreStatedType.nativeSegwit,
+            KeyCoreKeyEncoding.electrumVersionByte),
+        (wif(0x82), true, KeyCoreStatedType.nestedSegwit,
+            KeyCoreKeyEncoding.electrumVersionByte),
+      ]) {
+        final read =
+            typed(text).openKey(KeyCoreKeyForm.bitcoin, KeyCoreCurve.bitcoin);
+        try {
+          expect((read.compressed, read.stated, read.encoding),
+              (compressed, stated, encoding),
+              reason: text);
+          expect(read.session.secp256k1PublicKey('m'), expected.compressed);
+        } finally {
+          read.session.close();
+        }
+      }
+      expect(
+          () => typed(wif(0xEF))
+              .openKey(KeyCoreKeyForm.bitcoin, KeyCoreCurve.bitcoin),
+          problem(KeyCoreKeyProblem.testNetwork));
+      expect(
+          () => typed(BytesUtils.toHexString(secret))
+              .openKey(KeyCoreKeyForm.bitcoin, KeyCoreCurve.bitcoin),
+          problem(KeyCoreKeyProblem.bareHex));
+      expect(
+          () => typed(wif(0x80)).openKey(KeyCoreKeyForm.hex, KeyCoreCurve.evm),
+          problem(KeyCoreKeyProblem.notThisFormat));
+    });
+
+    test('refused: no key on the curve, a word entry, a form the curve does '
+        'not take, a phrase sealed as a key', () {
+      expect(
+          () => typed('f' * 64).openKey(KeyCoreKeyForm.hex, KeyCoreCurve.evm),
+          refused(KeyCoreRefusal.key));
+      expect(
+          () => typed('11' * 32)
+              .openKey(KeyCoreKeyForm.hex, KeyCoreCurve.solana),
+          refused(KeyCoreRefusal.argument));
+      final words = core.newEntry(KeyCoreWordList.bip39);
+      addTearDown(words.close);
+      expect(() => words.openKey(KeyCoreKeyForm.hex, KeyCoreCurve.evm),
+          refused(KeyCoreRefusal.kind));
+      final session = core.open('legal winner thank year wave sausage worth '
+          'useful legal winner thank yellow');
+      addTearDown(session.close);
+      expect(() => session.sealKey(account), refused(KeyCoreRefusal.kind));
+    });
+
+    test('typed key by key: its length, its pieces, drawn from the printable '
+        'sheet', () {
+      final printable = GlyphSheet(
+          Uint8List.fromList([
+            for (var k = 0; k < 94; k++) ...List.filled(6, 10 + k),
+          ]),
+          cellWidth: 3,
+          cellHeight: 2,
+          alphabet: GlyphAlphabet.printable);
+      final letters = GlyphSheet(Uint8List(26 * 6), cellWidth: 3, cellHeight: 2);
+      String charactersOf(Uint8List picture) => String.fromCharCodes([
+            for (var cell = 0; cell < 8; cell++)
+              if (picture[cell * 3 * 4 + 3] != 0)
+                0x21 + picture[cell * 3 * 4 + 3] - 10,
+          ]);
+      final entry = core.newEntry(KeyCoreWordList.key);
+      addTearDown(entry.close);
+      expect('0x!~abcdefXYZ'.codeUnits.every(entry.key), isTrue);
+      expect(entry.key(0x7f), isFalse);
+      expect(entry.key(KeyCoreEntry.space), isTrue, reason: 'changes nothing');
+      expect((entry.length, entry.wordCount, entry.suggestionCount), (13, 2, 0));
+      expect(charactersOf(entry.drawWord(0, printable, 0xffffffff)), '0x!~abcd');
+      expect(charactersOf(entry.drawWord(1, printable, 0xffffffff)), 'efXYZ');
+      expect(entry.wordTextForScreenReader(1), 'efXYZ');
+      expect(() => entry.drawWord(0, letters, 0xffffffff),
+          refused(KeyCoreRefusal.argument));
+      expect(entry.paste('  5Hue\nCGU8 '), isTrue);
+      expect(entry.length, 8);
+      expect(entry.paste('5Hu\u00e9'), isFalse, reason: 'not ASCII');
+      expect(entry.length, 8, reason: 'as it was');
     });
   });
 }

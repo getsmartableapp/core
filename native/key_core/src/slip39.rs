@@ -535,13 +535,17 @@ mod tests {
     /// SatoshiLabs' vectors, the file `test/slip39_test.dart` pins: each
     /// `[description, mnemonics, master secret hex, xprv]`, the secret empty
     /// where the set must be refused. Generated with the passphrase "TREZOR".
+    ///
+    /// Built into the test binary rather than read at run time: the binary
+    /// also runs on an emulator (`tool/test_on_emulator.sh`), where the Mac's
+    /// path to the file does not exist and both tests that read it failed
+    /// (found 6 December 2026).
     fn vectors() -> Vec<(String, Vec<String>, String)> {
-        let text = std::fs::read_to_string(concat!(
+        let text = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../test/support/slip39_vectors.json"
-        ))
-        .expect("the vectors file");
-        let value: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+        ));
+        let value: serde_json::Value = serde_json::from_str(text).expect("JSON");
         value
             .as_array()
             .expect("a list")

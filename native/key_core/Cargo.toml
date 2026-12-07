@@ -96,6 +96,11 @@ blake2 = { version = "=0.10.6", default-features = false }
 getrandom = { version = "=0.2.17", default-features = false }
 argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "zeroize"] }
 base64ct = { version = "1", default-features = false, features = ["alloc"] }
+# Base58 and Base58Check, for a private key typed on the app's own keyboard
+# and read here (8c-3): a Bitcoin or Zcash WIF, a Solana keypair. The version
+# and the features `bip32` already builds for its extended keys, so nothing
+# new enters the tree; decoded onto a buffer of ours, no allocation.
+bs58 = { version = "=0.5.1", default-features = false, features = ["check"] }
 
 # **`starknet-crypto` without its RFC 6979 module** (17 November 2026): the
 # crate's only use of `crypto-bigint` 0.5 (RUSTSEC-2026-0387), with no fixed

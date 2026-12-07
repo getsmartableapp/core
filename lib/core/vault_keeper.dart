@@ -142,8 +142,17 @@ class VaultKeeper {
   /// that the record holding it can be rewritten without opening it
   /// (`docs/RUST_KEY_CORE_DESIGN.md#phase-5b`, O23). Only while
   /// [holdsAccountKey].
-  String sealKeyWithAccountKey(Uint8List secret) =>
-      base64Encode(CryptoUtils.encryptBytes(secret, _encryptionKey!));
+  String sealKeyWithAccountKey(Uint8List secret) {
+    keysSealedHere++;
+    return base64Encode(CryptoUtils.encryptBytes(secret, _encryptionKey!));
+  }
+
+  /// [sealKeyWithAccountKey] in the Rust key core: [seal] is handed the
+  /// account key and answers with the record the core sealed, in the same
+  /// layout — **a key typed into the core is sealed there, its bytes never on
+  /// this side** (8c-3, 4 December 2026). Only while [holdsAccountKey].
+  String sealKeyWith(Uint8List Function(Uint8List accountKey) seal) =>
+      base64Encode(seal(_encryptionKey!));
 
   /// Opens what [sealKeyWithAccountKey] sealed, as bytes the caller writes
   /// over when done. Throws when the account key held is not the one it was
@@ -169,6 +178,11 @@ class VaultKeeper {
   /// only by the tests that hold a key core build to opening none here (this
   /// file stays free of Flutter, so no `@visibleForTesting`).
   static int keysOpenedHere = 0;
+
+  /// How many imported keys [sealKeyWithAccountKey] sealed on this side —
+  /// read only by the tests that hold an import from the app's own keyboard
+  /// to sealing none here (8c-3).
+  static int keysSealedHere = 0;
 
   /// [openKeyWithAccountKey] in the Rust key core: [open] is handed the
   /// record and the account key and answers with what it opened there —
@@ -318,6 +332,9 @@ class VaultKeeper {
     required bool backedUp,
     bool madeHere = false,
   }) async {
+    // Never over a stored wallet: only the create flow saves this way, and it
+    // makes a new wallet, never a replacement (5 December 2026).
+    await _refuseOverStoredWallet(replacing: false);
     final vaultKey = CryptoUtils.randomKey();
     final vault = SeedVault(
       id: 'primary',
@@ -339,6 +356,9 @@ class VaultKeeper {
     _activeVaultId = vault.id;
     _encryptionKey ??= CryptoUtils.randomKey();
 
+    // Before the write, so an undo after a write that failed half way still
+    // removes what it may have left.
+    _unprotectedWrittenHere = true;
     await _writeVaults();
     // **Finish, then report.** `clearLegacySeed` throws when the keystore will
     // not confirm the deletion, and the wallet in front of it has already been
@@ -363,12 +383,30 @@ class VaultKeeper {
   /// open — and it would answer "yes" to `hasStoredWallet`, so the app would
   /// meet the person with an unlock screen instead of the create flow they
   /// were halfway through.
+  ///
+  /// **Only what this keeper wrote.** The create flow calls this from its
+  /// error path whatever the error was, and the save it undoes may have been
+  /// refused before writing anything — over a stored wallet, or over a store
+  /// it could not read (5 December 2026). Writing the empty list then would
+  /// erase the very wallet the refusal kept.
+  ///
+  /// **Taken back only once the empty list is written** (6 December 2026): an
+  /// undo that failed leaves this creation's own wallet stored, and the
+  /// password the create flow asks for next may still replace it
+  /// ([_refuseOverStoredWallet]).
   Future<void> discardUnprotectedWallet() async {
+    if (!_unprotectedWrittenHere) return;
     _vaults.clear();
     _vaultKeys.clear();
     _activeVaultId = null;
     await SecureStorage.saveSeedVaults('[]');
+    _unprotectedWrittenHere = false;
   }
+
+  /// Whether [discardUnprotectedWallet] has something of this keeper's to
+  /// take back: a vault with no password, written by
+  /// [saveSealedSeedWithoutPassword] and not yet replaced by a password save.
+  bool get unprotectedWrittenHere => _unprotectedWrittenHere;
 
   /// Gives a passwordless wallet its password, for the first time.
   ///
@@ -420,6 +458,10 @@ class VaultKeeper {
   ///
   /// [accountSpan], [derivedCount], [backedUp] and [madeHere] are as in
   /// [saveSeedWithoutPassword]; [madeHere] is `SeedVault.madeHere`.
+  ///
+  /// **Refused with [WalletAlreadyOnDevice] over a stored wallet** unless
+  /// [replacing] — which only the forgot-password restore asks for, having
+  /// said so first (5 December 2026).
   Future<void> saveSeed(
     String mnemonic,
     String password, {
@@ -427,6 +469,7 @@ class VaultKeeper {
     required int derivedCount,
     required bool backedUp,
     bool madeHere = false,
+    bool replacing = false,
   }) =>
       _saveSeed(
         (vaultKey) => _sealedHere(mnemonic, vaultKey),
@@ -435,6 +478,7 @@ class VaultKeeper {
         derivedCount: derivedCount,
         backedUp: backedUp,
         madeHere: madeHere,
+        replacing: replacing,
       );
 
   /// [saveSeed] for a phrase this side never reads — a wallet a split backup
@@ -449,6 +493,7 @@ class VaultKeeper {
     required int derivedCount,
     required bool backedUp,
     bool madeHere = false,
+    bool replacing = false,
   }) =>
       _saveSeed(
         seal,
@@ -457,6 +502,7 @@ class VaultKeeper {
         derivedCount: derivedCount,
         backedUp: backedUp,
         madeHere: madeHere,
+        replacing: replacing,
       );
 
   Future<void> _saveSeed(
@@ -465,9 +511,11 @@ class VaultKeeper {
     required int accountSpan,
     required int derivedCount,
     required bool backedUp,
+    required bool replacing,
     bool madeHere = false,
   }) async {
     requireSealablePassword(password);
+    await _refuseOverStoredWallet(replacing: replacing);
     final salt = List<int>.generate(16, (i) => _secureRandom.nextInt(256));
     final derived = await CryptoUtils.deriveKey(password, salt);
     // The phrase is sealed under a key that was never typed by anybody.
@@ -492,6 +540,9 @@ class VaultKeeper {
       ..[vault.id] = vaultKey;
     _activeVaultId = vault.id;
     await _writeVaults();
+    // What is stored now has a password: nothing for the create flow's undo
+    // to take back.
+    _unprotectedWrittenHere = false;
 
     // Its own random key for imported accounts, from the first moment, so this
     // wallet never has to be converted later. See _resolveAccountKey.
@@ -522,6 +573,29 @@ class VaultKeeper {
     _clearSensitiveData();
     if (incomplete != null) throw incomplete;
   }
+
+  /// Refuses a save over a wallet already stored on this device, before
+  /// anything is written, unless the save is one that [replacing]s it.
+  ///
+  /// **Asked of storage, not of this keeper's memory**: the screen that saves
+  /// has a keeper of its own that never opened the stored wallet. A store
+  /// that cannot be read refuses too — `hasStoredWallet` throws rather than
+  /// answering "no", and unreadable is not absent.
+  ///
+  /// **Nor over this creation's own wallet**: a vault with no password this
+  /// keeper wrote and could not take back. The create flow's password, asked
+  /// for when the PIN could not be armed, saves the same phrase over it
+  /// (6 December 2026); refusing it left a wallet nothing could open.
+  Future<void> _refuseOverStoredWallet({required bool replacing}) async {
+    if (replacing || _unprotectedWrittenHere) return;
+    if (await SecureStorage.hasStoredWallet()) {
+      throw const WalletAlreadyOnDevice();
+    }
+  }
+
+  /// Whether this keeper wrote a vault with no password that
+  /// [discardUnprotectedWallet] may take back.
+  bool _unprotectedWrittenHere = false;
 
   /// Every recovery phrase this wallet holds, newest last. Empty until unlock.
   final List<SeedVault> _vaults = [];
@@ -1399,6 +1473,34 @@ class VaultKeeper {
   /// return the phrase. Read from the stored record, so it answers whether or
   /// not a wallet is open, as [loadSeed] did. Throws [WrongPassword] for a
   /// wrong [password], which the screens count.
+  /// The active wallet's sealed record and the key [password] derives for it,
+  /// for the key core to open and draw — **no phrase is decrypted here** (step
+  /// 2 of the owner's plan of 30 November 2026). The same refusals as
+  /// [revealPhrase]: no wallet, an unreadable record, no password yet, and
+  /// [WrongPassword]. The key is the caller's to write over.
+  Future<({List<int> record, Uint8List key})> sealedPhrase(
+      String password) async {
+    final stored = await _readVaults();
+    if (stored.isEmpty) {
+      if (_vaultRecordUnreadable) throw const VaultRecordUnreadable();
+      throw Exception('No stored seed');
+    }
+    final id = _activeVaultId ?? await SecureStorage.getActiveVaultId();
+    final vault =
+        stored.firstWhere((v) => v.id == id, orElse: () => stored.first);
+    if (!vault.hasPassword) {
+      throw Exception('This wallet has no password yet. Unlock it with your '
+          'PIN, and set a password when it asks.');
+    }
+    final key = await _keyFrom(vault, password);
+    if (key == null) throw const WrongPassword();
+    return (record: base64Decode(vault.encryptedSeed), key: key);
+  }
+
+  /// The active wallet's phrase decrypted **in Dart** — kept for tests that
+  /// need the words to compare. Back up draws them in the key core since
+  /// 3 December 2026 ([sealedPhrase]); no screen calls this (the provider's
+  /// door to it is `@visibleForTesting`).
   Future<String> revealPhrase(String password) async {
     final stored = await _readVaults();
     if (stored.isEmpty) {

@@ -26,6 +26,7 @@
  * and against the simulator's library by test_on_ios_simulator.sh.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "key_core.h"
@@ -209,6 +210,127 @@ int main(void) {
                        &from_seal) == KC_ERR_SEAL &&
             from_seal == 0,
         "a changed tag refused as a seal");
+
+  /* A phrase made in the core (ABI 45): a session from the system's random
+     bytes, a key of it, and any count but 12 or 24 refused. */
+  uint64_t made = 0;
+  uint8_t made_key[33];
+  CHECK(kc_generate_phrase(12, &made) == KC_OK && made != 0, "make a phrase");
+  CHECK(kc_secp256k1_public_key(made, path, path_len, KC_PUBLIC_KEY_COMPRESSED,
+                                made_key, sizeof made_key) == KC_OK,
+        "a made phrase's key");
+  CHECK(kc_close(made) == KC_OK, "close the made phrase");
+  made = 7;
+  CHECK(kc_generate_phrase(13, &made) == KC_ERR_ARGUMENT && made == 0,
+        "thirteen words refused");
+
+  /* ABI 46: a made phrase's word drawn, a quiz asked and closed. */
+  uint64_t shown = 0, quiz = 0;
+  uint8_t sheet[26 * 2 * 2], picture[8 * 2 * 2 * 4], count = 0, position = 9;
+  memset(sheet, 200, sizeof sheet);
+  CHECK(kc_generate_phrase(12, &shown) == KC_OK, "make a phrase to show");
+  CHECK(kc_phrase_word_count(shown, &count) == KC_OK && count == 12,
+        "twelve words");
+  CHECK(kc_phrase_draw_word(shown, 0, sheet, sizeof sheet, 2, 2, 0xffffffffu,
+                            picture, sizeof picture) == KC_OK &&
+            picture[3] != 0,
+        "a word drawn");
+  CHECK(kc_quiz_new(shown, &quiz) == KC_OK && quiz != 0, "a quiz");
+  CHECK(kc_quiz_position(quiz, 0, &position) == KC_OK && position < 12,
+        "its first position");
+  CHECK(kc_quiz_close(quiz) == KC_OK, "the quiz closed");
+
+  /* ABI 47: a split backup's paper share, kept in the core by number. */
+  static const char labels[] =
+      "{\"bid\":null,\"at\":\"2026-12-03T00:00:00.000Z\",\"m\":8192,\"t\":1,\"p\":1}";
+  static const char sealing[] = "correct horse battery staple";
+  static char made_json[64 * 1024];
+  size_t made_len = 0;
+  CHECK(kc_slip39_backup(shown, 2, 2, 1, (const uint8_t *)sealing,
+                         strlen(sealing), (const uint8_t *)labels,
+                         strlen(labels), (uint8_t *)made_json,
+                         sizeof made_json - 1, &made_len) == KC_OK,
+        "a split backup with a paper share");
+  made_json[made_len] = 0;
+  const char *at = strstr(made_json, "\"paper\":");
+  uint64_t paper = at ? strtoull(at + 8, NULL, 10) : 0;
+  CHECK(paper != 0 && strstr(made_json, "\"w\"") == NULL,
+        "the paper share named by number, its words not in the JSON");
+  CHECK(kc_paper_word_count(paper, &count) == KC_OK && count == 20,
+        "twenty words on paper");
+  CHECK(kc_paper_draw_word(paper, 0, sheet, sizeof sheet, 2, 2, 0xffffffffu,
+                           picture, sizeof picture) == KC_OK &&
+            picture[3] != 0,
+        "a paper word drawn");
+  uint8_t found = 9;
+  CHECK(kc_paper_compare(paper, (const uint8_t *)"academic", 8, 0, &found) ==
+                KC_OK &&
+            found == 0,
+        "one word is not the share");
+
+  /* ABI 49: the paper share typed back on the app's keyboard, into the core,
+     read there and compared there; then restored from alone. */
+  uint64_t share_entry = 0;
+  CHECK(kc_entry_new(2, &share_entry) == KC_OK && share_entry != 0,
+        "a share's entry");
+  int share_typed = 1;
+  for (uint8_t i = 0; i < 20 && share_typed; i++) {
+    uint8_t word[16];
+    size_t word_len = 0;
+    share_typed &= kc_paper_word_text(paper, i, word, sizeof word, &word_len) == KC_OK;
+    for (size_t j = 0; j < word_len; j++)
+      share_typed &= kc_entry_key(share_entry, word[j]) == KC_OK;
+    share_typed &= kc_entry_key(share_entry, ' ') == KC_OK;
+    memset(word, 0, sizeof word);
+  }
+  uint8_t fields[KC_SHARE_FIELDS];
+  CHECK(share_typed &&
+            kc_entry_share(share_entry, fields, sizeof fields) == KC_OK &&
+            fields[2] == 1 && fields[6] == 1 && fields[7] == 1 &&
+            fields[8] == 2,
+        "the typed share's fields: one group, member 1, two needed");
+  found = 9;
+  CHECK(kc_paper_compare_entry(paper, share_entry, &found) == KC_OK &&
+            found == 1,
+        "the typed share is the paper share");
+  uint64_t from_typed = 9;
+  uint8_t share_needed = 9, share_read = 9;
+  CHECK(kc_slip39_restore((const uint8_t *)"[]", 2, share_entry, 0,
+                          (const uint8_t *)sealing, strlen(sealing),
+                          &from_typed, &share_needed,
+                          &share_read) == KC_ERR_SHARE &&
+            from_typed == 0 && share_needed == 2 && share_read == 1,
+        "one typed share alone restores nothing");
+  CHECK(kc_entry_close(share_entry) == KC_OK, "the share's entry closed");
+  CHECK(kc_paper_close(paper) == KC_OK, "the paper share closed");
+  CHECK(kc_paper_close(paper) == KC_ERR_HANDLE, "and closed once");
+
+  /* ABI 48: a phrase typed key by key into the core, then opened there. */
+  uint64_t entry = 0;
+  CHECK(kc_entry_new(1, &entry) == KC_OK && entry != 0, "an entry");
+  int typed = 1;
+  for (const char *k = PHRASE; *k; k++) typed &= kc_entry_key(entry, (uint8_t)*k) == KC_OK;
+  uint8_t suggestions = 9;
+  CHECK(typed && kc_entry_counts(entry, &count, &suggestions) == KC_OK &&
+            count == 12 && suggestions == 1,
+        "twelve words typed, the last one's word suggested");
+  CHECK(kc_entry_key(entry, 'A') == KC_ERR_ARGUMENT, "no other key");
+  CHECK(kc_entry_draw(entry, 0, 11, sheet, sizeof sheet, 2, 2, 0xffffffffu,
+                      picture, sizeof picture) == KC_OK &&
+            picture[3] != 0,
+        "a typed word drawn");
+  uint64_t typed_handle = 0;
+  uint8_t same = 9;
+  CHECK(kc_entry_open(entry, &typed_handle) == KC_OK && typed_handle != 0 &&
+            kc_matches_session(typed_handle, handle, &same) == KC_OK &&
+            same == 1,
+        "the typed phrase opens the same wallet");
+  CHECK(kc_close(typed_handle) == KC_OK, "and closes");
+  CHECK(kc_entry_close(entry) == KC_OK, "the entry closed");
+  CHECK(kc_entry_close(entry) == KC_ERR_HANDLE, "and closed once");
+  CHECK(kc_close(shown) == KC_OK, "the shown phrase closed");
+  memset(picture, 0, sizeof picture);
+  memset(made_json, 0, sizeof made_json);
 
   CHECK(kc_secp256k1_public_key(handle, path, path_len,
                                 KC_PUBLIC_KEY_COMPRESSED, public_key,
@@ -653,6 +775,85 @@ int main(void) {
                                      sizeof cardano_key) == KC_ERR_KIND,
         "an imported key asked for Icarus refused");
   CHECK(kc_close(imported) == KC_OK, "close the imported key");
+
+  /* ABI 50 (8c-3): the same key typed into a key entry as hex, read there,
+     sealed there and opened from the record - never crossing as bytes. */
+  {
+    uint64_t key_entry = 0, typed_key = 0, reopened = 0;
+    uint8_t detail[KC_KEY_DETAIL], record[KC_SEALED_KEY_LEN];
+    uint8_t key_sheet[94 * 2 * 2];
+    size_t record_len = 0;
+    uint16_t length = 0;
+    uint8_t suggestions_none = 9;
+    static const uint8_t account_key[32] = {7};
+    CHECK(kc_entry_new(3, &key_entry) == KC_OK && key_entry != 0,
+          "a key entry");
+    CHECK(kc_secp256k1_export_private_key(handle, path, path_len, key,
+                                          sizeof key) == KC_OK,
+          "the key to type");
+    to_hex(key, sizeof key, hex);
+    memset(key, 0, sizeof key);
+    int key_typed = kc_entry_key(key_entry, '0') == KC_OK &&
+                    kc_entry_key(key_entry, 'X') == KC_OK;
+    for (const char *k = hex; *k; k++)
+      key_typed &= kc_entry_key(key_entry, (uint8_t)*k) == KC_OK;
+    memset(hex, 0, sizeof hex);
+    CHECK(key_typed && kc_entry_key(key_entry, ' ') == KC_OK &&
+              kc_entry_length(key_entry, &length) == KC_OK && length == 66 &&
+              kc_entry_counts(key_entry, &count, &suggestions_none) == KC_OK &&
+              count == 9 && suggestions_none == 0,
+          "66 characters typed, nine pieces, no suggestions");
+    CHECK(kc_entry_draw(key_entry, 0, 0, sheet, sizeof sheet, 2, 2,
+                        0xffffffffu, picture, sizeof picture) ==
+              KC_ERR_ARGUMENT,
+          "a key is not drawn from the letters' sheet");
+    memset(key_sheet, 255, sizeof key_sheet);
+    CHECK(kc_entry_draw(key_entry, 0, 8, key_sheet, sizeof key_sheet, 2, 2,
+                        0xffffffffu, picture, sizeof picture) == KC_OK &&
+              picture[3] != 0 && picture[8 * 2 * 4 - 1] == 0,
+          "its last piece drawn from the printable sheet, two characters");
+    CHECK(kc_entry_open_key(key_entry, KC_KEY_FORM_HEX,
+                            KC_CURVE_ED25519_SOLANA,
+                            &typed_key, detail,
+                            sizeof detail) == KC_ERR_ARGUMENT &&
+              typed_key == 0,
+          "hex is not a Solana key");
+    CHECK(kc_entry_open_key(key_entry, KC_KEY_FORM_WIF,
+                            KC_CURVE_SECP256K1_ZCASH, &typed_key, detail,
+                            sizeof detail) == KC_ERR_KEY_TEXT &&
+              detail[0] == KC_KEY_PROBLEM_NOT_THIS_FORMAT && typed_key == 0,
+          "hex is not a WIF");
+    CHECK(kc_entry_open_key(key_entry, KC_KEY_FORM_HEX,
+                            KC_CURVE_SECP256K1_EVM, &typed_key, detail,
+                            sizeof detail) == KC_OK &&
+              typed_key != 0 && detail[0] == 0,
+          "the typed key opened as EVM's");
+    CHECK(kc_secp256k1_public_key(typed_key, (const uint8_t *)"m", 1,
+                                  KC_PUBLIC_KEY_COMPRESSED, imported_public,
+                                  sizeof imported_public) == KC_OK &&
+              memcmp(imported_public, public_key, sizeof public_key) == 0,
+          "the typed key is the phrase's");
+    CHECK(kc_seal_key(typed_key, account_key, sizeof account_key, record,
+                      sizeof record, &record_len) == KC_OK &&
+              record_len == KC_SEALED_KEY_LEN,
+          "the typed key sealed in the core");
+    CHECK(kc_seal_key(handle, account_key, sizeof account_key, record,
+                      sizeof record, &record_len) == KC_ERR_KIND,
+          "a phrase is not sealed as a key");
+    CHECK(kc_open_sealed_key(KC_CURVE_SECP256K1_EVM, record,
+                             KC_SEALED_KEY_LEN, account_key,
+                             sizeof account_key, &reopened) == KC_OK &&
+              kc_secp256k1_public_key(reopened, (const uint8_t *)"m", 1,
+                                      KC_PUBLIC_KEY_COMPRESSED,
+                                      imported_public,
+                                      sizeof imported_public) == KC_OK &&
+              memcmp(imported_public, public_key, sizeof public_key) == 0,
+          "and its record opens on the same key");
+    memset(record, 0, sizeof record);
+    CHECK(kc_close(reopened) == KC_OK && kc_close(typed_key) == KC_OK,
+          "both key sessions closed");
+    CHECK(kc_entry_close(key_entry) == KC_OK, "the key entry closed");
+  }
   CHECK(kc_ed25519_export_private_key(handle, solana, solana_len, key,
                                       sizeof key) == KC_OK &&
             kc_open_key(KC_CURVE_ED25519, key, sizeof key, &imported) == KC_OK,

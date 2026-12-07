@@ -502,6 +502,7 @@ dependencies = [
  "bip32",
  "bip39",
  "blake2",
+ "bs58",
  "crypto-bigint",
  "curve25519-dalek",
  "ed25519-dalek",

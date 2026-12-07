@@ -8,6 +8,76 @@ as [docs/releasing.md](docs/releasing.md#version-numbers) applies it to this
 code. Each version names the Smartable Wallet release its files were exported
 from.
 
+## [3.0.0] - 2026-12-07
+
+Exported from Smartable Wallet 3.1.0 (build 26).
+
+The recovery phrase, a split backup's share and a private key are no longer
+handed to Dart as text when they are made, shown or typed. The key core makes
+the phrase, draws its words as pictures, asks and marks the backup check, and
+keeps what is typed on the app's own keyboard. Three paths still give Dart
+the text: a paste and a scanned code, which the platform hands the app as a
+string before the core takes it, and a screen reader, to which the core
+spells one word at a time. A share written on paper and the shares typed
+back are now handed over by number, so `kc_slip39_backup`, `kc_slip39_check`
+and `kc_slip39_restore` changed meaning, and that is why this is a major
+version ([docs/releasing.md](docs/releasing.md#version-numbers)). The ABI is
+51; 42 is an addition this core does not carry.
+
+### Changed
+
+- `kc_slip39_backup` keeps a share meant for paper in the core and gives its
+  number, read with the `kc_paper_*` calls, in place of its words.
+- `kc_slip39_check` takes that number (`uint64_t paper`) in place of the
+  words.
+- `kc_slip39_restore` takes the typed shares as an entry (`uint64_t entry`,
+  from the `kc_entry_*` calls) in place of words.
+- `VaultKeeper`'s four saves (`saveSeed`, `saveSealedSeed`,
+  `saveSeedWithoutPassword`, `saveSealedSeedWithoutPassword`) refuse, before
+  anything is written, to save a wallet over one already stored, with
+  `WalletAlreadyOnDevice` (new in `seed_vault.dart`). `saveSeed` and
+  `saveSealedSeed` take `replacing: true` for the one save that replaces: the
+  forgot-password restore.
+
+### Added
+
+- `kc_generate_phrase` (ABI 45): a new phrase made in the core, held by a
+  session; Dart is given none of its words, but one at a time to a screen
+  reader (`kc_phrase_word_text`, below).
+- `kc_phrase_word_count`, `kc_phrase_draw_word` and `kc_phrase_word_text`, and
+  `kc_quiz_new`, `kc_quiz_position`, `kc_quiz_draw_option`, `kc_quiz_check`
+  and `kc_quiz_close` (ABI 46): the phrase's words drawn into the caller's
+  pixel buffer, spelled one at a time for a screen reader, and the backup
+  check asked and marked in the core.
+- `kc_paper_word_count`, `kc_paper_draw_word`, `kc_paper_word_text`,
+  `kc_paper_compare` and `kc_paper_close` (ABI 47): a split backup's paper
+  share, kept and drawn the same way.
+- `kc_entry_new`, `kc_entry_key`, `kc_entry_paste`,
+  `kc_entry_take_suggestion`, `kc_entry_word_state`, `kc_entry_counts`,
+  `kc_entry_draw`, `kc_entry_text`, `kc_entry_clear`, `kc_entry_open` and
+  `kc_entry_close` (ABI 48): the app's own keyboard types the phrase letter by
+  letter into the core. `kc_entry_share` and `kc_paper_compare_entry`
+  (ABI 49): a share typed the same way. `kc_entry_length`,
+  `kc_entry_open_key` and `kc_seal_key` (ABI 50): a private key typed, read
+  and sealed in the core, with `bs58` 0.5.1, already in the tree through
+  `bip32`.
+- `kc_close_all_at_isolate_end` (ABI 51): the end of the app's main isolate
+  closes every session. The binding's `dart/bin/isolate_end_check.dart` and
+  `tool/check_isolate_end_aot.sh` check that a release (AOT) build keeps it.
+- `kc_cardano_read_deposit` (ABI 44): a Cardano deposit to Maya read for the
+  review, its memo taken from the CIP-20 metadata the body commits to.
+- `kc_zcash_sign_transaction`'s second spelling (ABI 43): a request whose
+  output is an `OP_RETURN` memo, read out — a sale of ZEC through THORChain
+  or Maya.
+- `kc_cosmos_read_sign_doc` reads THORChain's own `types.MsgSend` and
+  `types.MsgDeposit` on `thorchain-1` (addresses `thor1…`, keys at coin type
+  931), and Osmosis's exact-out swap (`MsgSwapExactAmountOut`) and an IBC
+  transfer.
+- `VaultKeeper.sealedPhrase` and `VaultKeeper.sealKeyWith`, so that the core
+  opens and seals with the account key.
+- `THIRD_PARTY_NOTICES.md` names the THORChain, Osmosis and Cardano
+  transactions the new readings are tested on.
+
 ## [2.0.1] - 2026-11-17
 
 Exported from Smartable Wallet 3.0.1 (build 24).
@@ -151,6 +221,7 @@ Exported from Smartable Wallet 2.2.0 (build 21).
     derived from the wallet password; a share written on paper leaves only a
     note on the phone, never its words.
 
+[3.0.0]: https://gitlab.com/getsmartable-app/core/-/releases/v3.0.0
 [2.0.1]: https://gitlab.com/getsmartable-app/core/-/releases/v2.0.1
 [2.0.0]: https://gitlab.com/getsmartable-app/core/-/releases/v2.0.0
 [1.0.1]: https://gitlab.com/getsmartable-app/core/-/releases/v1.0.1

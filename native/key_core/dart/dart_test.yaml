@@ -1,0 +1,5 @@
+# Suites one at a time (5 December 2026). The key core's sessions are the
+# process's, and `dart test` runs each suite as an isolate group of one
+# process: `isolate_end_test.dart` closes every session — what it tests — and
+# would close the oracle test's under it if the two ran at once.
+concurrency: 1
